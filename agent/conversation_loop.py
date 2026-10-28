@@ -805,6 +805,14 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     Mutates ``agent._cached_system_prompt`` and persists a freshly-built prompt on first
     build. Row states ``missing``/``null``/``empty``/``present`` are logged and DB
     failures log at WARNING so silent prefix-cache misses show in ``agent.log``."""
+    # A host-owned override replaces the whole prompt and must win over any prompt
+    # persisted by an earlier turn (otherwise changing it would silently not apply
+    # to an existing session).
+    override = getattr(agent, "system_prompt_override", None)
+    if override is not None:
+        agent._cached_system_prompt = override
+        return
+
     stored_prompt = None
     stored_state = "missing"
     session_row = None

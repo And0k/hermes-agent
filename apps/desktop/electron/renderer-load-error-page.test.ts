@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { buildRendererLoadErrorPage, loadRendererLoadErrorPage } from './renderer-load-error-page'
+import {
+  buildRendererLoadErrorPage,
+  installRendererRecoveryReload,
+  loadRendererLoadErrorPage
+} from './renderer-load-error-page'
 
 test('error page names the failure and carries a Reload button', () => {
   const html = buildRendererLoadErrorPage({
@@ -20,15 +24,20 @@ test('error page names the failure and carries a Reload button', () => {
   assert.match(html, /location\.reload\(\)/)
 })
 
-test('error page reload button targets the real renderer URL when provided', () => {
+test('error page reload button asks main instead of navigating to file: itself', () => {
   const html = buildRendererLoadErrorPage({
     errorDescription: 'load failed',
     reloadUrl: 'file:///C:/Hermes%20Agent/dist/index.html'
   })
 
   // A data: page cannot recover with location.reload() (it would re-render
-  // the error page) — the button must navigate back to the app URL.
-  assert.match(html, /location\.replace\("file:\/\/\/C:\/Hermes%20Agent\/dist\/index\.html"\)/)
+  // the error page) and Chromium blocks a data: → file: navigation, so the
+  // button may only ASK main for the load (see installRendererRecoveryReload).
+  assert.match(
+    html,
+    /location\.replace\("hermes-recover:\/\/reload" \+ "\?target=" \+ encodeURIComponent\("file:\/\/\/C:\/Hermes%20Agent\/dist\/index\.html"\)\)/
+  )
+  assert.doesNotMatch(html, /location\.replace\("file:/)
   assert.doesNotMatch(html, /location\.reload\(\)/)
 })
 
@@ -83,4 +92,108 @@ test('loadRendererLoadErrorPage loads a data: URL and swallows loadURL rejection
   }
 
   await assert.doesNotReject(() => loadRendererLoadErrorPage(rejectingWin))
+})
+
+function fakeContents() {
+  const listeners = new Map<string, ((event: unknown, legacyUrl?: string) => void)[]>()
+  const loads: string[] = []
+
+  return {
+    loads,
+    contents: {
+      on(event: string, listener: (event: unknown, legacyUrl?: string) => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), listener])
+
+        return this
+      },
+      removeListener(event: string, listener: (event: unknown, legacyUrl?: string) => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter(l => l !== listener)
+        )
+
+        return this
+      },
+      async loadURL(url: string) {
+        loads.push(url)
+      }
+    },
+    emit(event: string, payload: unknown, legacyUrl?: string) {
+      for (const listener of listeners.get(event) ?? []) {
+        listener(payload, legacyUrl)
+      }
+    },
+    count(event: string) {
+      return (listeners.get(event) ?? []).length
+    }
+  }
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('a recovery reload request loads the renderer bundle instead of being dropped', async () => {
+  const fake = fakeContents()
+  const logs: string[] = []
+  installRendererRecoveryReload(fake.contents, { log: line => logs.push(line) })
+
+  // Exactly what the recovery page does on click.
+  const requested = 'hermes-recover://reload?target=' + encodeURIComponent('file:///opt/hermes/dist/index.html')
+
+  let prevented = false
+
+  fake.emit('will-navigate', { url: requested, preventDefault: () => (prevented = true) })
+  await tick()
+
+  assert.equal(prevented, true)
+  assert.deepEqual(fake.loads, ['file:///opt/hermes/dist/index.html'])
+  assert.match(logs.join('\n'), /reloading|loading .*index\.html/)
+})
+
+test('a reload request to something other than the bundle is refused', async () => {
+  const fake = fakeContents()
+  const logs: string[] = []
+  installRendererRecoveryReload(fake.contents, { log: line => logs.push(line) })
+
+  fake.emit('will-navigate', {
+    url: 'hermes-recover://reload?target=' + encodeURIComponent('http://evil.example/x.html'),
+    preventDefault: () => {}
+  })
+  fake.emit('will-navigate', { url: 'hermes-recover://reload', preventDefault: () => {} })
+  await tick()
+
+  assert.deepEqual(fake.loads, [])
+  assert.match(logs.join('\n'), /refused/)
+})
+
+test('the bridge leaves ordinary navigation alone', async () => {
+  const fake = fakeContents()
+  installRendererRecoveryReload(fake.contents, {})
+
+  let prevented = false
+
+  fake.emit('will-navigate', {
+    url: 'file:///opt/hermes/dist/index.html',
+    preventDefault: () => (prevented = true)
+  })
+  await tick()
+
+  assert.equal(prevented, false)
+  assert.deepEqual(fake.loads, [])
+})
+
+test('disposing the bridge stops it answering reload requests', async () => {
+  const fake = fakeContents()
+  const dispose = installRendererRecoveryReload(fake.contents, {})
+
+  assert.equal(fake.count('will-navigate'), 1)
+  dispose()
+  assert.equal(fake.count('will-navigate'), 0)
+
+  fake.emit('will-navigate', {
+    url: 'hermes-recover://reload?target=' + encodeURIComponent('file:///opt/hermes/dist/index.html'),
+    preventDefault: () => {}
+  })
+  await tick()
+
+  assert.deepEqual(fake.loads, [])
 })

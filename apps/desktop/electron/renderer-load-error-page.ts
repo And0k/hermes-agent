@@ -38,11 +38,26 @@ export interface RendererLoadErrorDetails {
   /**
    * URL to navigate to when the user clicks Reload. On a data: page
    * `location.reload()` would just re-render the error page, so recovery
-   * must target the real renderer URL. Omitted → the button reloads in
-   * place (harmless: the caller's load-failure policy re-surfaces).
+   * must target the real renderer URL.
+   *
+   * The page cannot navigate there itself: Chromium refuses a data: → file:
+   * navigation ("Not allowed to load local resource"), which used to leave
+   * the button dead. The page therefore asks MAIN through an unhandled
+   * scheme and `installRendererRecoveryReload` performs the real load.
+   * Omitted → the button reloads in place (harmless: the caller's
+   * load-failure policy re-surfaces).
    */
   reloadUrl?: string
 }
+
+/**
+ * The scheme the recovery page navigates to when Reload is clicked. Main
+ * intercepts it in `will-navigate` and never lets it become a real
+ * navigation, so it needs no protocol registration. The target rides along
+ * percent-encoded and is validated in main before it is loaded.
+ */
+export const RENDERER_RECOVERY_RELOAD_URL = 'hermes-recover://reload'
+const RECOVERY_RELOAD_SCHEME_PREFIX = 'hermes-recover:'
 
 /**
  * Escape a ``JSON.stringify`` result for embedding inside an inline
@@ -61,8 +76,11 @@ function escapeInlineScriptJson(value: string): string {
 }
 
 function reloadButtonJs(details: RendererLoadErrorDetails): string {
+  // A data: page may not navigate to file: itself, so the click only asks
+  // main — see installRendererRecoveryReload.
   const target = details.reloadUrl
-    ? `location.replace(${escapeInlineScriptJson(JSON.stringify(details.reloadUrl))})`
+    ? `location.replace(${JSON.stringify(RENDERER_RECOVERY_RELOAD_URL)}` +
+      ` + "?target=" + encodeURIComponent(${escapeInlineScriptJson(JSON.stringify(details.reloadUrl))}))`
     : 'location.reload()'
 
   return (
@@ -176,6 +194,111 @@ export function buildRendererLoadErrorPage(details: RendererLoadErrorDetails = {
 /** Minimal structural surface of BrowserWindow used here. */
 export interface LoadErrorWindowLike {
   loadURL: (url: string) => Promise<unknown>
+}
+
+/** The slice of `webContents` the recovery reload bridge needs. */
+export interface RecoveryReloadContents {
+  on(event: 'will-navigate', listener: RecoveryNavigateListener): unknown
+  removeListener?(event: 'will-navigate', listener: RecoveryNavigateListener): unknown
+  loadURL: (url: string) => Promise<unknown>
+}
+
+/**
+ * `will-navigate` delivers the event object (with `url`) in current Electron
+ * and the URL as a second argument in older shapes; both are read.
+ */
+export type RecoveryNavigateListener = (event: RecoveryNavigateEvent, legacyUrl?: string) => void
+
+export interface RecoveryNavigateEvent {
+  url?: string
+  preventDefault?: () => void
+}
+
+/**
+ * The real renderer URL a recovery click asks for, or `null` when the URL is
+ * not a reload request or its target is not something we may load (a bundle
+ * file when there is no dev server, the dev server itself otherwise).
+ */
+export function parseRendererRecoveryReloadRequest(rawUrl: string, devServer?: string | null): string | null {
+  let parsed: URL
+
+  try {
+    parsed = new URL(String(rawUrl || ''))
+  } catch {
+    return null
+  }
+
+  if (parsed.protocol !== RECOVERY_RELOAD_SCHEME_PREFIX || parsed.hostname !== 'reload') {
+    return null
+  }
+
+  const target = parsed.searchParams.get('target') || ''
+
+  if (!target) {
+    return null
+  }
+
+  if (devServer) {
+    return target.startsWith(devServer) ? target : null
+  }
+
+  try {
+    return new URL(target).protocol === 'file:' ? target : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Let a recovery page's Reload button actually recover (#116472).
+ *
+ * The recovery page is a data: URL and Chromium refuses a data: → file:
+ * navigation outright ("Not allowed to load local resource"): the button
+ * used to change nothing at all and the window stayed stuck on the notice.
+ * Navigating to an unhandled scheme DOES reach main's `will-navigate`, so
+ * that is the page's only way to ask for the load it cannot perform.
+ *
+ * Deferred through `setImmediate` — Electron warns about re-entrant
+ * webContents calls inside a navigation event handler.
+ */
+export function installRendererRecoveryReload(
+  contents: RecoveryReloadContents,
+  options: { devServer?: string | null; log?: (line: string) => void } = {}
+): () => void {
+  const log = options.log ?? (() => {})
+  const devServer = options.devServer ?? null
+
+  const onWillNavigate: RecoveryNavigateListener = (event, legacyUrl) => {
+    const requested = typeof event?.url === 'string' ? event.url : legacyUrl
+
+    if (!requested || !requested.startsWith(RECOVERY_RELOAD_SCHEME_PREFIX)) {
+      return
+    }
+
+    event.preventDefault?.()
+
+    const target = parseRendererRecoveryReloadRequest(requested, devServer)
+
+    if (!target) {
+      log(`[renderer:recovery] refused reload request: ${requested.slice(0, 200)}`)
+
+      return
+    }
+
+    log(`[renderer:recovery] reload requested; loading ${target}`)
+
+    setImmediate(() => {
+      contents.loadURL(target).catch(error => {
+        log(`[renderer:recovery] reload failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    })
+  }
+
+  contents.on('will-navigate', onWillNavigate)
+
+  return () => {
+    contents.removeListener?.('will-navigate', onWillNavigate)
+  }
 }
 
 const DATA_URL_PREFIX = 'data:text/html;charset=utf-8,'

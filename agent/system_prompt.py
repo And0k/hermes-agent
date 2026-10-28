@@ -804,7 +804,17 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
     """Assemble the full prompt; cached on ``agent._cached_system_prompt`` and
     only rebuilt after compression.  Tiers are ordered stable -> context ->
-    volatile so implicit longest-prefix caches keep the unchanged scaffold."""
+    volatile so implicit longest-prefix caches keep the unchanged scaffold.
+
+    When ``agent.system_prompt_override`` is set (not None) it *replaces* the
+    entire assembled prompt — identity, guidance, context, memory and skills.
+    An empty string therefore means "no system prompt at all". Hosts that must
+    own the persona verbatim (e.g. the Home Assistant voice path) use this.
+    """
+    override = getattr(agent, "system_prompt_override", None)
+    if override is not None:
+        agent._cached_system_prompt_static = ""
+        return override
     parts = build_system_prompt_parts(agent, system_message=system_message)
     agent._cached_system_prompt_static = parts["stable"]
     # Surface context-file truncation warnings in chat, not only in logs.
