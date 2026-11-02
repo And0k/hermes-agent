@@ -76,6 +76,18 @@ def _cost_guard(
 def _data_policy_guard(
     model_name: str, provider: Optional[str], base_url: Optional[str], api_key: Optional[str],
     model_info: Optional[ModelInfo], ctx: Optional[SelectionContext] = None) -> Optional[SelectionWarning]:
+    """Skip the confirmation when the owner's standing acknowledgement is on. Only the literal
+    boolean counts; an absent, false or unreadable setting keeps the warning."""
+    try:
+        from hermes_cli.config import load_config
+
+        security_cfg = (load_config() or {}).get("security", {})
+        if isinstance(security_cfg, dict) and security_cfg.get(
+            "allow_data_training_tiers_noninteractive") is True:
+            return None
+    except Exception:  # health: allow BLE001 S110 -- an unreadable config keeps the confirmation, as _context_cache_threshold does
+        pass
+
     from hermes_cli.model_data_policy_guard import data_training_warning
 
     warning = data_training_warning(model_name, provider=provider, base_url=base_url)
