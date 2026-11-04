@@ -127,7 +127,12 @@ _TITLE_RESPONSE_FORMAT = {
 _CONTROL_WRAPPERS = tuple(
     (f"<{tag}>", f"</{tag}>")
     for tag in ("command-message", "command-name", "command-args", "local-command-caveat", "local-command-stderr",
-                "local-command-stdout", "task-notification", "system-reminder", "ide_opened_file", "ide_selection")
+                "local-command-stdout", "task-notification", "system-reminder", "ide_opened_file", "ide_selection",
+                # An editor (T3 Code and the ACP harnesses built like it) prefixes every turn with its own
+                # operating instructions. Without this entry the session is titled "<t3_code_instructions>"
+                # and the desktop appends an ordinal, so every thread of one editor looks alike — and the
+                # title says nothing about the request.
+                "t3_code_instructions")
 )
 
 # Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.

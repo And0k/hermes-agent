@@ -86,6 +86,21 @@ class TestGenerateTitle:
         assert is_titleable_user_message(msg) is True
         assert derive_title(msg) == "Review @file:notes.txt and fix the off-by-one"
 
+    def test_editor_instruction_wrapper_does_not_become_the_title(self):
+        """An editor prefixes every turn with its own operating instructions.
+
+        Titled from the wrapper, every thread of one editor reads
+        "<t3_code_instructions>" and the desktop appends an ordinal; the task
+        heading after the wrapper is the title the editor shows."""
+        msg = (
+            "<t3_code_instructions>\n## T3 Code interaction mode: Default\n"
+            "Prefer making reasonable assumptions.\n</t3_code_instructions>\n\n"
+            "t_ab12cd34 quick-translate: wire SUPER+SHIFT+T to the script\n\nScope: ..."
+        )
+
+        assert is_titleable_user_message(msg) is True
+        assert (derive_title(msg) or "").startswith("t_ab12cd34 quick-translate")
+
     def test_title_input_budget_and_manual_attachments_stay_unread(self):
         title_input = build_title_input("Describe the release plan", "p" * MAX_TITLE_INPUT_CHARS)
 
