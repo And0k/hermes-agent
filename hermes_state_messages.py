@@ -413,6 +413,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         msg["display_metadata"] = self._encode_display_metadata(display_metadata)
         tool_calls = _parse_tool_calls(tool_calls)
         message_timestamp = _coerce_timestamp(timestamp, time.time())
+        caller_uid = message_uid_or_none(msg)  # only a caller-supplied id can already name a row
         stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
         self._stamp_tool_call_uids(msg, tool_calls, {})
         params = self._message_row_params(
@@ -420,6 +421,15 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         def _do(conn):
             self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+            if caller_uid is not None:
+                # A re-delivery of an attempt this store already holds (a retried stream, the gateway
+                # queue replaying a row whose ack was lost) is not a second message: its uid and
+                # payload name the row it came from.
+                from agent.transcript_repair import stored_delivery_row
+                stored = stored_delivery_row(
+                    conn, session_id, role, caller_uid, params[2], self._encode_content, self._decode_content)
+                if stored is not None:
+                    return int(stored["id"])
             msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
             self._bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
             return msg_id
@@ -1985,3 +1995,74 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         if affected_ids:
             logger.info("Permanently cleared %d stale tool-call marker row(s) in state.db (#78148)", len(affected_ids))
         return _result(affected_ids, backup_path)
+
+    def collapse_duplicate_turn_rows(self, *, session_id: Optional[str] = None, dry_run: bool = True,
+                                     backup: bool = True) -> dict[str, Any]:
+        """Collapse byte-identical rows an attempt was written with twice (one row per delivery defect).
+
+        A re-delivered turn attempt used to append a second row for a message the store already held. Both
+        copies carry the turn's ``timestamp`` to the microsecond, its role and a byte-identical payload.
+        Rows are grouped on exactly ``(role, content, timestamp, tool_name, tool_call_id, tool_calls)``, so
+        two messages that differ in content, role, turn identity or timestamp are never merged: a
+        legitimately repeated message (the same text sent twice on purpose) has its own timestamp.
+
+        A group is only collapsed when it holds no compaction-archived row (``compacted = 1``): those are
+        generation copies the display read already folds, and this command must not rewrite archives. The
+        kept row is the live one, else the newest; every other physical copy is DELETEd and the session's
+        counters are recomputed in the same transaction. ``dry_run`` (the default) reports what it would
+        remove and writes nothing; ``backup`` takes a ``VACUUM INTO`` snapshot before a real run.
+        """
+        def _find(conn) -> tuple[list[dict[str, Any]], list[int]]:
+            sessions = [session_id] if session_id else [
+                row[0] for row in conn.execute("SELECT id FROM sessions ORDER BY id").fetchall()]
+            groups: list[dict[str, Any]] = []
+            removed: list[int] = []
+            for sid in sessions:
+                seen: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                for row in conn.execute(
+                        "SELECT id, role, content, timestamp, tool_name, tool_call_id, tool_calls, active, compacted "
+                        "FROM messages WHERE session_id = ? ORDER BY id", (sid,)).fetchall():
+                    key = (row["role"], row["content"], row["timestamp"], row["tool_name"],
+                           row["tool_call_id"], row["tool_calls"])
+                    seen.setdefault(key, []).append(dict(row))
+                for copies in seen.values():
+                    if len(copies) < 2 or any(copy["compacted"] for copy in copies):
+                        continue
+                    # Prefer the live row; among equals the newest physical copy is the one a display read
+                    # paints, so that is the one kept.
+                    winner = max(copies, key=lambda copy: (int(copy["active"] or 0), copy["id"]))
+                    groups.append({"session_id": sid, "kept": int(winner["id"]), "copies": copies})
+                    removed.extend(int(copy["id"]) for copy in copies if copy is not winner)
+            return groups, removed
+
+        with self._read_ctx() as conn:
+            groups, removed_ids = _find(conn)
+        backup_path: Optional[str] = None
+        if dry_run or not removed_ids:
+            return {"dry_run": dry_run, "rows_affected": len(removed_ids), "row_ids": sorted(removed_ids),
+                    "groups": groups, "backup_path": None}
+        if backup:
+            import datetime
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = str(self.db_path.with_name(f"{self.db_path.name}.pre-collapse-duplicates-backup-{stamp}"))
+            with self._lock:
+                self._conn.execute("VACUUM INTO ?", (backup_path,))
+            logger.info("Backed up state.db to %s before collapsing duplicate turn rows", backup_path)
+
+        def _do(conn):
+            # Re-derive inside the write txn: a concurrent append between the scan and BEGIN must not be
+            # removed on the strength of a stale group.
+            _groups, ids = _find(conn)
+            if ids:
+                conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(ids)})", ids)
+                for sid in {group["session_id"] for group in _groups}:
+                    active, tool_calls = self._active_transcript_counts(conn, sid)
+                    conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (active, tool_calls, sid))
+            return _groups, ids
+
+        groups, removed_ids = self._execute_write(_do)
+        if removed_ids:
+            logger.info("Collapsed %d duplicate turn row(s) across %d session(s) in state.db",
+                        len(removed_ids), len(groups))
+        return {"dry_run": False, "rows_affected": len(removed_ids), "row_ids": sorted(removed_ids),
+                "groups": groups, "backup_path": backup_path}

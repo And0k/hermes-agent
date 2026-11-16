@@ -150,6 +150,77 @@ def _active_uid_dedupe(
     return durable
 
 
+def active_uid_rows(
+    conn: sqlite3.Connection, session_id: str, messages: list[dict[str, Any]]
+) -> dict[str, list[sqlite3.Row]]:
+    """ACTIVE durable rows by uid for dicts that carry an id but no row address or CAS digest.
+
+    ``message_uid`` is minted once per logical occurrence at its first insert (``stamp_message_uid``)
+    and preserved through every re-delivery: a restored history, a flush retry, the gateway's queue
+    replay and any wire hop — its non-underscore name survives where ``_row_id`` and
+    ``DB_ROW_SNAPSHOT`` are stripped. Dicts that carry either are excluded: the row-addressed CAS path
+    above owns them. Runs inside the caller's write transaction, so the active set cannot move between
+    this read and the INSERT.
+    """
+    candidate_uids = sorted({
+        uid
+        for msg in messages
+        if isinstance(msg, dict)
+        and not msg.get(RESTORED_FROM_STORE)
+        and not isinstance(msg.get("_row_id"), int)
+        and not isinstance(msg.get(DB_ROW_SNAPSHOT), str)
+        and (uid := message_uid_or_none(msg))
+    })
+    rows_by_uid: dict[str, list[sqlite3.Row]] = {}
+    for chunk in _id_chunks(candidate_uids):
+        for row in conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 "
+            f"AND message_uid IN ({_placeholders(chunk)})",
+            (session_id, *chunk),
+        ).fetchall():
+            rows_by_uid.setdefault(row["message_uid"], []).append(row)
+    return rows_by_uid
+
+
+def redelivered_row(
+    encoded_content: Any, rows: list[sqlite3.Row], role: str,
+    encode_content_fn: Callable[[Any], Any], decode_content_fn: Callable[[Any], Any],
+) -> Mapping[str, Any] | None:
+    """The ACTIVE row *encoded_content* delivers again for one uid, or None.
+
+    The key is the uid AND the replayed payload: a caller may reuse a uid on changed content (an edit
+    is a new message, never a re-delivery), while a genuinely repeated message never shares a uid
+    because every fresh dict mints its own at its first insert. Content is compared through the
+    restore lens too, because a restored dict was rebuilt from the sanitized/stripped view of the row.
+    """
+    for row in rows:
+        if row["role"] != role:
+            continue
+        if row["content"] == encoded_content:
+            return row
+        view = SessionMessagesMixin._loaded_view_content(row["role"], decode_content_fn(row["content"]))
+        if encode_content_fn(view) == encoded_content:
+            return row
+    return None
+
+
+def stored_delivery_row(
+    conn: sqlite3.Connection, session_id: str, role: str, uid: str | None, encoded_content: Any,
+    encode_content_fn: Callable[[Any], Any], decode_content_fn: Callable[[Any], Any],
+) -> Mapping[str, Any] | None:
+    """One-row twin of :func:`active_uid_rows` + :func:`redelivered_row` for the single-append writer."""
+    if not uid:
+        return None
+    row = conn.execute(
+        "SELECT * FROM messages WHERE session_id = ? AND role = ? AND active = 1 AND message_uid = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (session_id, role, uid),
+    ).fetchone()
+    if row is None:
+        return None
+    return redelivered_row(encoded_content, [row], role, encode_content_fn, decode_content_fn)
+
+
 # Owned columns a restore projection may leave off the dict: ``token_count`` is never decoded, the summary
 # flag only on request, and the underscore identity maps are lost to any wire strip. A dict without a value
 # says nothing about the column, so the row's value stands (the flush row turns an absent summary flag into
@@ -208,6 +279,11 @@ def resolve_and_repair_transcript_batch(
 
     inserted_rows: list[dict[str, Any]] = []
     durable_uids = _active_uid_dedupe(conn, session_id, messages)
+    # The idempotence key at the write boundary: (session, role, uid) plus the replayed payload. A retried
+    # stream, a gateway queue replay or a fresh agent process re-delivers the same attempt's dicts with
+    # their uid and timestamp intact but every underscore marker stripped, so the provenance-gated guard
+    # below cannot see them and each delivery appended another LIVE row.
+    uid_rows = active_uid_rows(conn, session_id, messages)
     for msg in messages:
         existing_row_id = msg.get("_row_id") if isinstance(msg, dict) else None
         role = msg.get("role", "unknown") if isinstance(msg, dict) else "unknown"
@@ -220,6 +296,28 @@ def resolve_and_repair_transcript_batch(
             # has neither proof, even when role/content/timestamp happen to equal an older message exactly.
             target_row = _active_logical_message_row(conn, session_id, role, message_uid_or_none(msg))
         if target_row is None:
+            if (
+                isinstance(msg, dict)
+                and not msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+                # A dict the flush restored FROM the store is tested on its whole replayed payload below:
+                # a sidecar it carries beyond the row (another api_content, replayed reasoning) is new
+                # information and must insert. This key is for a plain re-delivery of live dicts.
+                and not msg.get(RESTORED_FROM_STORE)
+                and (redelivered := redelivered_row(
+                    encode_content_fn(msg.get("content")),
+                    uid_rows.get(message_uid_or_none(msg) or "", ()),
+                    role, encode_content_fn, decode_content_fn,
+                )) is not None
+            ):
+                # The same turn attempt delivered again: adopt the row it already owns and skip the
+                # INSERT. Stamping the address, timestamp, identity and CAS digest keeps a later
+                # in-place edit on the rewrite path instead of appending a third row.
+                msg["_row_id"] = int(redelivered["id"])
+                msg["timestamp"] = redelivered["timestamp"]
+                _restore_row_identity(redelivered, msg)
+                msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(redelivered)
+                msg[_DB_PERSISTED_MARKER] = True
+                continue
             if (
                 isinstance(msg, dict)
                 and (stored := durable_uids.get(message_uid_or_none(msg) or ""))

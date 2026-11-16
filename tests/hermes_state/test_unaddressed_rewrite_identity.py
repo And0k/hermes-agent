@@ -71,8 +71,33 @@ def test_mutated_replay_rewrites_its_original_row(db, include_row_ids, content, 
     assert (after[0]["content"], after[0]["token_count"]) == (content, token_count)
 
 
-def test_fresh_identical_message_is_never_adopted_by_payload(db):
-    """Content, timestamps and even a copied message_uid are not proof: only uid + CAS snapshot is."""
+def test_fresh_identical_message_without_a_uid_still_inserts(db):
+    """Content and timestamps are not identity: a fresh dict mints its own uid and inserts.
+
+    The uid is what ties a delivery to the attempt it came from (see
+    ``test_a_copied_uid_is_the_attempt_key_for_a_redelivery``); a genuinely repeated message
+    carries no uid of its own until its own first insert.
+    """
+    sid = "identical-twins"
+    db.create_session(sid, "desktop")
+    first = {"role": "user", "content": "same", "timestamp": 3000.0}
+    assert db.append_messages_batch(sid, [first]) == 1
+
+    second = {"role": "user", "content": "same", "timestamp": 3000.0}
+    assert db.append_messages_batch(sid, [second]) == 1
+
+    rows = _active_rows(db, sid)
+    assert len(rows) == 2
+    assert rows[0]["message_uid"] != rows[1]["message_uid"]
+
+
+def test_a_copied_uid_is_the_attempt_key_for_a_redelivery(db):
+    """A delivery whose uid already names an active row with the same payload is that row, not a new one.
+
+    This is the write-boundary idempotence key: a retried stream / queue replay re-delivers the
+    attempt's dicts with their uid intact but every underscore marker stripped, so the exact
+    ``uid + CAS snapshot`` proof is unavailable while the uid still identifies the occurrence.
+    """
     sid = "identical-twins"
     db.create_session(sid, "desktop")
     first = {"role": "user", "content": "same", "timestamp": 3000.0}
@@ -80,6 +105,8 @@ def test_fresh_identical_message_is_never_adopted_by_payload(db):
     first_uid = _active_rows(db, sid)[0]["message_uid"]
 
     second = {"role": "user", "content": "same", "timestamp": 3000.0, MESSAGE_UID: first_uid}
-    assert db.append_messages_batch(sid, [second]) == 1
+    assert db.append_messages_batch(sid, [second]) == 0
 
-    assert len(_active_rows(db, sid)) == 2
+    rows = _active_rows(db, sid)
+    assert len(rows) == 1
+    assert rows[0]["message_uid"] == first_uid

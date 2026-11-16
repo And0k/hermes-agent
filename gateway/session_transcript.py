@@ -87,6 +87,10 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
         # notification turns, #82888). DB-only; stripped from provider-bound payloads.
         "display_kind": message.get("display_kind"),
         "display_metadata": message.get("display_metadata"),
+        # The attempt id. Enough by itself for the write boundary to recognise a re-delivery of a row
+        # this store already holds (a retried stream, a queue replay, a spool replay after restart);
+        # a fresh message carries none and mints its own at insert.
+        "message_uid": message.get("message_uid"),
     }
     for key in _BOUND_TEXT_KEYS:
         kwargs[key] = _bindable_text(kwargs[key])
