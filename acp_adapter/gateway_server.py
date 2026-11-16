@@ -16,7 +16,7 @@ from acp.schema import (
 
 from hermes_cli.gateway_client import GatewayClientError, connect_gateway
 from hermes_constants import get_hermes_home
-from acp_adapter.gateway_reply import GatewayReplyMixin, _text
+from acp_adapter.gateway_reply import GatewayReplyMixin, _text, failure_copy
 from acp_adapter.session import _translate_acp_cwd, _normalize_cwd_for_compare
 
 logger = logging.getLogger(__name__)
@@ -720,7 +720,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             # Our own lost turn: the same refusal whether session.info or this completion woke us.
             raise GatewayClientError(self._unknown_recovery(session_id, admission_id))
         if outcome == "failed":
-            raise GatewayClientError("admitted_turn_failed")
+            # A failed turn must stay a failed request, but the request error is the ONLY part every
+            # ACP editor renders verbatim (T3 Code shows its message, never data.details), so it
+            # carries the turn's own copy: a readable cause instead of a bare "internal error". The
+            # reply text was already projected as the failed turn's assistant message by
+            # ``_finish_reply``; this is its second carrier for clients that drop the turn's text.
+            raise acp.RequestError(-32603, failure_copy(terminal))
         from acp_adapter.gateway_session_meta import turn_usage
         # The turn's last ``session.usage`` precedes its ``message.complete`` on the stream.
         return PromptResponse(stop_reason="cancelled" if outcome == "cancelled" else "end_turn",
@@ -846,11 +851,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         try:
             outcome = {"interrupted": "cancelled"}.get(receipt.get("outcome"), receipt.get("outcome"))
             result = saved.get("result") or {}
-            await self._finish_reply(session_id, held_id, admission_id, {
-                "text": result.get("final_response") or "", "outcome": outcome,
-                "response_reused": result.get("response_reused"), "receipt": True})
+            # The turn's own copy settles here too: ``prompt`` wakes on this terminal and its failed
+            # branch reports the copy in the request error, so the record must keep the text.
+            payload = {"text": result.get("final_response") or "", "outcome": outcome,
+                       "response_reused": result.get("response_reused"), "receipt": True}
+            await self._finish_reply(session_id, held_id, admission_id, payload)
             async with self._changed:
-                self._terminals[admission_id] = {"outcome": outcome}
+                self._terminals[admission_id] = payload
                 self._changed.notify_all()
         finally:
             self._settling.discard(admission_id)

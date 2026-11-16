@@ -16,6 +16,25 @@ def _text(payload):
     return text if isinstance(text, str) else ""
 
 
+# A failed turn the owner settled without a reply text (a bare exception in its runner) still has to
+# say something readable: both carriers of the cause use this instead of a bare failure code.
+FAILED_TURN_FALLBACK_COPY = (
+    "This turn failed before it could answer, so nothing here is a reply. "
+    "Send it again, or start a new session if it fails the same way."
+)
+
+
+def failure_copy(payload):
+    """The readable cause of a failed turn: the copy the owner settled it with (its ``final_response``).
+
+    An ACP editor reports a refused prompt by the JSON-RPC error message alone (T3 Code reads
+    ``AcpRequestError.errorMessage`` and never ``data``), so this text is the only place a failure's
+    cause can reach the owner as a sentence.
+    """
+    text = _text(payload)
+    return text if text.strip() else FAILED_TURN_FALLBACK_COPY
+
+
 class GatewayReplyMixin:
     async def _project_tool(self, kind, sid, editor_id, aid, payload):
         """``tool.start`` / ``tool.complete`` as the in-process callbacks projected them (#134889 ACP-15)."""
@@ -105,6 +124,10 @@ class GatewayReplyMixin:
         streamed = self._streamed.pop(aid, "")
         shown = self._segments.pop(aid, [])
         cut = self._cut.pop(aid, None)
+        if payload.get("outcome") == "failed" and not text.strip():
+            # A failed turn the owner settled with no reply text needs a body of its own, or the
+            # editor's turn ends with words on the screen that belong to nobody.
+            return failure_copy(payload)
         # Local interrupt status is metadata; ACP carries it in stop_reason.
         if not text or (payload.get("outcome") == "cancelled"
                         and text.startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX)):

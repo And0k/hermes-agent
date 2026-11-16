@@ -2,11 +2,16 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import acp
 import pytest
 from acp.schema import TextContentBlock
 
+from acp_adapter.gateway_reply import FAILED_TURN_FALLBACK_COPY
 from acp_adapter.gateway_server import GatewayACPAgent
-from hermes_cli.gateway_client import GatewayClientError
+
+# What a refused turn (``agent.turn_failure_copy.launch_credentials_copy``) carries as the cause.
+COPY = ("This chat's API key changed since the session started, so this message wasn't processed. "
+        "Start a new session to use your current key.")
 
 
 def agent_with_admission():
@@ -22,6 +27,11 @@ async def complete(agent, admission_id, outcome, text):
     await agent._project({'session_id': 's', 'type': 'message.complete',
                           'admission_id': admission_id,
                           'payload': {'outcome': outcome, 'text': text}})
+
+
+def editor_messages(agent):
+    """Every assistant message frame the editor received, in order."""
+    return [call.kwargs['update'] for call in agent._conn.session_update.await_args_list]
 
 
 @pytest.mark.asyncio
@@ -45,6 +55,66 @@ async def test_cancelled_admission_suppresses_only_interrupt_metadata(text, visi
 
 
 @pytest.mark.asyncio
+async def test_completed_admission_still_answers_with_its_reply_and_no_error():
+    """A settled turn answers with its text alone and raises nothing: only failure changed."""
+    agent = agent_with_admission()
+    await complete(agent, 'current', 'completed', 'The answer')
+    response = await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert response.stop_reason == 'end_turn'
+    assert [message.content.text for message in editor_messages(agent)] == ['The answer']
+
+
+@pytest.mark.asyncio
+async def test_failed_admission_shows_its_cause_as_one_message_and_in_the_request_error():
+    """The copy reaches the editor twice, in this order: one assistant message, then the refusal.
+
+    Order matters: the reply frame is projected while the turn settles, so it is on the wire before
+    ``prompt`` raises the request error that ends the turn.
+    """
+    agent = agent_with_admission()
+    await complete(agent, 'current', 'failed', COPY)
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    messages = editor_messages(agent)
+    assert [message.content.text for message in messages] == [COPY]
+    assert len({message.message_id for message in messages}) == 1
+    assert (caught.value.code, str(caught.value)) == (-32603, COPY)
+
+
+@pytest.mark.asyncio
+async def test_failed_admission_settled_without_copy_still_says_why():
+    """A turn the owner settled with no text (a bare exception in its runner) is never silent and
+    never reports a bare failure code: the fallback copy rides the message and the refusal alike."""
+    agent = agent_with_admission()
+    await complete(agent, 'current', 'failed', '')
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert [message.content.text for message in editor_messages(agent)] == [FAILED_TURN_FALLBACK_COPY]
+    assert str(caught.value) == FAILED_TURN_FALLBACK_COPY
+
+
+@pytest.mark.asyncio
+async def test_failed_admission_recovered_from_a_receipt_keeps_its_cause():
+    """A retried submit whose turn already settled reads the copy off the receipt's result, so the
+    refusal names the same cause as the live completion would."""
+    agent = agent_with_admission()
+
+    async def rpc(method, **_kwargs):
+        if method == 'prompt.submit':
+            # A retry of an un-acked submit whose turn already settled: the receipt names the
+            # terminal outcome, ``prompt.receipt`` adds the recorded result.
+            return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed'}
+        return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed',
+                'result': {'final_response': COPY}}
+
+    agent._gateway.rpc.side_effect = rpc
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert [message.content.text for message in editor_messages(agent)] == [COPY]
+    assert str(caught.value) == COPY
+
+
+@pytest.mark.asyncio
 async def test_refused_reattach_after_a_replay_gap_still_fails_the_pump():
     """A gap re-attaches that session (test_gateway_replay_gap); a refused re-attach ends the wait as
     before: the pump fails, the next call redials."""
@@ -61,10 +131,19 @@ async def test_refused_reattach_after_a_replay_gap_still_fails_the_pump():
 
 @pytest.mark.asyncio
 async def test_failed_admission_raises_without_poisoning_the_next_success():
+    """A failed turn refuses the prompt with the turn's own copy, and the session takes the next one.
+
+    The refusal used to be a bare ``GatewayClientError("admitted_turn_failed")``. Every ACP editor
+    renders a refused prompt by the JSON-RPC error message alone — T3 Code shows
+    ``AcpRequestError.errorMessage`` and never ``data`` — so the owner saw ``internal error`` while
+    the cause sat unread in ``data.details``. The refusal is still an error (the turn did not
+    succeed); only its message now says what happened.
+    """
     agent = agent_with_admission()
     await complete(agent, 'current', 'failed', 'The admitted turn failed.')
-    with pytest.raises(GatewayClientError, match='admitted_turn_failed'):
+    with pytest.raises(acp.RequestError) as caught:
         await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert (caught.value.code, str(caught.value)) == (-32603, 'The admitted turn failed.')
     assert 'current' not in agent._terminals
     await complete(agent, 'current', 'completed', 'Operation interrupted: quoted model text')
     response = await agent.prompt([TextContentBlock(type='text', text='retry')], 's')

@@ -36,12 +36,19 @@ Stdout is reserved for ACP JSON-RPC transport. Human-readable logs go to stderr.
 
 `acp_adapter/gateway_server.py` waits for the completion of the exact submitted
 admission. A cancelled admission returns `stopReason: cancelled`; a failed
-admission raises an ACP request error rather than reporting `end_turn`. Ordinary
-completion still returns `end_turn`. Cancellation while waiting for the model
-suppresses the local `Operation interrupted: waiting for model response` status
-message; actual partial assistant text remains visible. Terminal outcomes come
-from the gateway's structured execution result, not from assistant prose or a
-session-wide cancellation flag.
+admission raises an ACP request error rather than reporting `end_turn`. That
+error's message is the turn's own failure copy (its `final_response`), never a
+bare tool code: an ACP editor renders a refused prompt by the JSON-RPC error
+message alone (T3 Code shows `AcpRequestError.errorMessage` and ignores `data`),
+so the copy is what makes a failed turn say why. The same copy is projected
+first as the turn's assistant message, so an editor that keeps the text still
+shows it; a failed turn the gateway settled with no text gets
+`gateway_reply.FAILED_TURN_FALLBACK_COPY` in both places rather than a silent
+failure. Ordinary completion still returns `end_turn`. Cancellation while
+waiting for the model suppresses the local `Operation interrupted: waiting for
+model response` status message; actual partial assistant text remains visible.
+Terminal outcomes come from the gateway's structured execution result, not from
+assistant prose or a session-wide cancellation flag.
 
 ## Major components
 
