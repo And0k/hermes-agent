@@ -1009,6 +1009,47 @@ def _cmd_clean_markers(db, args):
         print(f"✓ Cleared {report['rows_affected']} row(s).")
 
 
+def _cmd_collapse_duplicates(db, args):
+    target = getattr(args, "session", None)
+    session_id = None
+    if target:
+        session_id = db.resolve_session_id(target)
+        if not session_id:
+            return _not_found(target)
+    dry_run = not getattr(args, "apply", False)
+    print(f"{'Dry run' if dry_run else 'Applying'} — scanning for duplicate turn rows…")
+    report = db.collapse_duplicate_turn_rows(
+        session_id=session_id, dry_run=dry_run,
+        backup=not getattr(args, "no_backup", False),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({k: v for k, v in report.items() if k != "groups"}))
+        return 0
+    if report["rows_affected"] == 0:
+        print("✓ No duplicate turn rows found — nothing to collapse.")
+        return 0
+    for group in report["groups"]:
+        kept = group["kept"]
+        preview = next(copy for copy in group["copies"] if copy["id"] == kept)
+        print(f"\n{group['session_id']}: {len(group['copies']) - 1} duplicate(s) of row {kept} "
+              f"({preview['role']}, {_fmt_duplicate_preview(preview['content'])})")
+        for copy in sorted(group["copies"], key=lambda copy: copy["id"]):
+            verb = "keep" if copy["id"] == kept else ("would remove" if dry_run else "removed")
+            print(f"  {verb:<12} {copy['id']}")
+    if report.get("backup_path"):
+        print(f"\n  backup: {report['backup_path']}")
+    if dry_run:
+        print(f"\nWould remove {report['rows_affected']} row(s). Re-run with --apply to delete them.")
+    else:
+        print(f"\n✓ Removed {report['rows_affected']} row(s).")
+    return 0
+
+
+def _fmt_duplicate_preview(content) -> str:
+    text = (content or "").replace("\n", " ").strip()
+    return f'"{text[:60]}…"' if len(text) > 60 else f'"{text}"'
+
+
 _BACKFILL_LABELS = {"backfill": "Rebuilding index", "backfill_cjk": "Building CJK index"}
 _COUNTED_PHASES = frozenset({*_BACKFILL_LABELS, "teardown"})
 
@@ -1383,6 +1424,7 @@ _DB_HANDLERS = {
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),
     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
+    "collapse-duplicates": _cmd_collapse_duplicates,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
     "refresh-prompts": _cmd_refresh_prompts,
 }

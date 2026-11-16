@@ -178,6 +178,23 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     _flag(sessions_clean_markers, "--no-backup", default=False,
         help="Skip the timestamped state.db backup taken before writing (not recommended)")
 
+    sessions_collapse = sessions_subparsers.add_parser("collapse-duplicates",
+        help="Collapse rows an assistant turn was stored twice for (one per delivery, not per attempt)",
+        description="A retried stream could append a second row for a turn attempt the store "
+            "already held: same role, same content, same timestamp to the microsecond. Those "
+            "copies replay as history and cost context on every later turn. This collapses "
+            "byte-identical copies of one attempt and keeps the live row. Rows are grouped on "
+            "role, content, timestamp, tool name, tool-call id and tool calls, so two messages "
+            "that differ in any of those are never merged, and compaction-archived generations "
+            "are never touched. Dry run by default; pass --apply to delete.")
+    sessions_collapse.add_argument("--session", default=None, metavar="SESSION_ID",
+        help="Only repair this session (id or unique prefix)")
+    _flag(sessions_collapse, "--apply", default=False,
+        help="Delete the duplicate rows (default is a dry run that only reports them)")
+    _flag(sessions_collapse, "--no-backup", default=False,
+        help="Skip the timestamped state.db backup taken before --apply writes")
+    _flag(sessions_collapse, "--json", help="Machine-readable output")
+
     sessions_optimize_storage = sessions_subparsers.add_parser("optimize-storage",
         help="Migrate the search index to the compact v23 layout (reclaims disk on large DBs)",
         description="Rebuild the full-text search index in the compact v23 "
