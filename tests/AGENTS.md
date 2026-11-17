@@ -16,6 +16,13 @@ Prepare a test interpreter with the checkout's bootstrapped Python:
 python -m pm.build_env --source . --out .venv --group dev --group test
 ```
 
+Tests that import `acp_adapter` or spawn the gateway need the `acp` extra as well, or
+every such file fails at collection with `ModuleNotFoundError: No module named 'acp'`:
+
+```bash
+python -m pm.build_env --source . --out .venv --group dev --group test --extra acp
+```
+
 This is a fresh build, not an in-place sync. If the disposable output exists,
 stop its processes and intentionally remove it before regeneration. The runner
 clears `PYTHONPATH`, so PM shell activation alone does not supply pytest. For a
