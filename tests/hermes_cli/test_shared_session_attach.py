@@ -4,10 +4,12 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from hermes_cli.active_sessions import try_acquire_active_session
+from hermes_cli.session_attach_runtime import attach_proof
 
 
 def test_discovery_uses_exact_profile_and_owner_handshake(tmp_path):
@@ -17,14 +19,22 @@ def test_discovery_uses_exact_profile_and_owner_handshake(tmp_path):
     other = tmp_path / "other"
     reply = {}
     requests = []
+    sign = {"on": True}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
-            payload = json.dumps(reply).encode()
+            payload = dict(reply)
+            nonce = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}.get("nonce")
+            if sign["on"] and nonce:
+                # The owner signs the caller's fresh nonce with the lease it holds.
+                payload["nonce"] = nonce
+                payload["attach_proof"] = attach_proof(
+                    payload["lease_id"], payload["session_id"], nonce)
+            body = json.dumps(payload).encode()
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(payload)
+            self.wfile.write(body)
 
         def log_message(self, *args):
             pass
@@ -56,6 +66,49 @@ def test_discovery_uses_exact_profile_and_owner_handshake(tmp_path):
         reply["websocket_url"] = "ws://example.com/api/ws?token=secret"
         with pytest.raises(ValueError, match="endpoint"):
             discover_attach_url("same-id", registry_home=home)
+    finally:
+        lease.release()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_an_echoing_listener_cannot_answer_for_the_lease(tmp_path):
+    """#120604: a rogue listener on the advertised port replays the query it was sent.
+
+    Mirroring the request is not ownership: the reply must sign this attempt's nonce with the
+    lease the registry names, and an echo carries no such proof, so discovery refuses and the
+    owner keeps its lease.
+    """
+    from hermes_cli.shared_session_attach import discover_attach_url
+    from hermes_cli.active_sessions import active_session_registry_snapshot
+
+    class Echo(BaseHTTPRequestHandler):
+        def do_GET(self):
+            query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            body = json.dumps({**query, "websocket_url":
+                               f"ws://127.0.0.1:{self.server.server_port}/api/ws?token=stolen"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    lease, error = try_acquire_active_session(
+        session_id="contested", surface="desktop", config={}, registry_home=tmp_path,
+        metadata={"live_session_id": "live", "shared_runtime_url": origin},
+    )
+    assert error is None
+    try:
+        with pytest.raises(ValueError, match="could not be verified"):
+            discover_attach_url("contested", registry_home=tmp_path)
+        assert active_session_registry_snapshot(tmp_path)[0]["lease_id"] == lease.lease_id
     finally:
         lease.release()
         server.shutdown()

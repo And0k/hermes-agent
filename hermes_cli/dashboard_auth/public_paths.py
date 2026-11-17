@@ -24,4 +24,11 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset({
     # Chronos managed-cron fire webhook (NAS -> agent). NOT cookie-gated: it
     # carries its own short-lived NAS-minted JWT (purpose=cron_fire), which the
     # handler verifies — the JWT, not this allowlist, is the security boundary.
-    "/api/cron/fire"})
+    "/api/cron/fire",
+    # Session-attach handshake for a second client of an already-open chat
+    # (``hermes_cli/shared_session_attach.py``). NOT a credential-free door: the
+    # handler serves loopback peers only and answers solely for a lease THIS
+    # process holds, so an off-host caller gets 403 from the handler itself. What
+    # the reply carries is a single-use socket ticket for one session, not a
+    # standing credential.
+    "/api/session-attach"})

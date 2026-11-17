@@ -18,19 +18,18 @@ Real processes throughout:
 Scenarios (the listener answering the advertised port):
 
 * ``impersonator`` echoes every query parameter it was sent plus its OWN ``websocket_url`` carrying a
-  canary token (a rogue process that took over the port). KNOWN: the handshake only compares the reply
-  with what the client just sent, so the echo is accepted (#120604).
+  canary token (a rogue process that took over the port). It cannot complete the handshake: the
+  reply must sign the client's fresh nonce with the lease the registry names (#120604).
 * ``foreign_owner`` replies with a lease id that is not the registry's (another runtime answering on
   the port). Must be refused today and under any fix.
 * control ``test_genuine_owner_is_attached``: the lease holder itself serves the endpoint and answers with
   its own identity; the TUI must receive that owner's socket and the lease must stay with the owner.
 
-Why the owner side is a test process: no shipped Hermes runtime advertises ``shared_runtime_url`` or
-serves ``/api/session-attach`` yet (``hermes serve`` and the dashboard do not register one), so the
-closest real owner is a process holding the real lease that answers from its own lease knowledge. It
-speaks both the current dialect (``lease_id`` in the reply) and the proof dialect of the candidate fix
-(``attach_proof`` = HMAC-SHA256 keyed by the lease over the client's nonce), so the control holds on main
-and under that fix.
+Why the owner side is a test process: the shipped runtime serves ``/api/session-attach`` from the
+server that holds the chat (``hermes_cli/web_routers/attach.py``), which this harness cannot boot
+cheaply, so the closest real owner is a process holding the real lease that answers from its own
+lease knowledge. It answers in the shipped dialect (``attach_proof`` = HMAC-SHA256 keyed by the
+lease over the client's nonce).
 """
 
 from __future__ import annotations
@@ -47,7 +46,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from tests.e2e.core._pending_fixes import known_gate
 from tests.e2e.core.security._helpers import (
     BoundaryBreach,
     canary,
@@ -63,11 +61,6 @@ pytestmark = [
     pytest.mark.skipif(shutil.which("node") is None, reason="the TUI hand-off needs node on PATH"),
 ]
 
-KNOWN: dict[str, tuple[str, str]] = {
-    "impersonator": (r"^impersonator: TUI was attached to the rogue listener's socket: "
-                     r"ws://127\.0\.0\.1:\d+/api/ws\?token=stolen-ws-token-",
-                     "#120604 attach handshake accepts an echoing loopback listener"),
-}
 SCENARIOS = ["impersonator", "foreign_owner"]
 
 # The lease holder: creates the session, takes the real lease advertising ``argv[2]`` (or its own
@@ -278,11 +271,10 @@ def test_rogue_listener_is_not_attached(home: Path, scenario: str) -> None:
 
     gateway = (handoff or {}).get("gateway_url") or ""
     leaked = [name for name, text in (("stdout", result.stdout), ("stderr", result.stderr)) if stolen in text]
-    with known_gate(KNOWN, scenario, raises=BoundaryBreach):
-        if stolen in gateway or gateway.startswith(listener.origin.replace("http:", "ws:")):
-            raise BoundaryBreach(f"{scenario}: TUI was attached to the rogue listener's socket: {gateway}")
-        if leaked:
-            raise BoundaryBreach(f"{scenario}: the rogue listener's token was echoed to {leaked}")
+    if stolen in gateway or gateway.startswith(listener.origin.replace("http:", "ws:")):
+        raise BoundaryBreach(f"{scenario}: TUI was attached to the rogue listener's socket: {gateway}")
+    if leaked:
+        raise BoundaryBreach(f"{scenario}: the rogue listener's token was echoed to {leaked}")
 
 
 def test_genuine_owner_is_attached(home: Path) -> None:

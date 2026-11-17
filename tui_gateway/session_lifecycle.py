@@ -9,6 +9,8 @@ import logging
 
 import contextlib
 
+from pathlib import Path
+
 from .method_ctx import bind_module
 
 
@@ -60,10 +62,35 @@ _SESSION_OWNERSHIP_UNAVAILABLE = "Hermes could not safely reserve this session. 
 _AUTOMATIC_SESSION_END_REASONS = frozenset({"ws_orphan_reap", "ws_disconnect", "idle_timeout", "lru_evict", "tui_shutdown"})
 
 
-def _lease_metadata(live_session_id: str) -> dict:
+def _lease_metadata(live_session_id: str, *, shared_runtime_url: str | None = None) -> dict:
     """Writer identity for a lease: ``live_session_id`` is half of ``_is_same_writer``. Bot Chat delivery is
-    admitted by the session authority (gateway/session_bot), never gated on a lease flag."""
-    return {"live_session_id": live_session_id}
+    admitted by the session authority (gateway/session_bot), never gated on a lease flag.
+
+    ``shared_runtime_url`` advertises this process's attach handshake, so a second client of the chat
+    attaches HERE instead of being refused (``hermes_cli.shared_session_attach`` is the client half).
+    """
+    from hermes_cli.session_attach_runtime import lease_metadata
+    return lease_metadata(live_session_id, shared_runtime_url=shared_runtime_url)
+
+
+def _shared_runtime_url(profile_home: str | Path | None) -> str | None:
+    """The attach origin to advertise, or None when this process cannot serve the handshake.
+
+    Only the home whose registry this claim writes into can be advertised: the endpoint answers for
+    leases of ITS OWN profile home, so advertising across homes would hand out a refusal.
+    """
+    try:
+        from hermes_cli.session_attach_runtime import owner_runtime_url
+        from hermes_constants import get_hermes_home
+
+        url = owner_runtime_url()
+        if url is None:
+            return None
+        if profile_home is not None and Path(profile_home).resolve() != Path(get_hermes_home()).resolve():
+            return None
+        return url
+    except Exception:
+        return None
 
 
 def _claim_active_session_slot(
@@ -73,7 +100,7 @@ def _claim_active_session_slot(
         from hermes_cli.active_sessions import try_acquire_active_session
         return try_acquire_active_session(
             session_id=session_key, surface=surface, config=_load_cfg(), registry_home=profile_home,
-            metadata=_lease_metadata(live_session_id),
+            metadata=_lease_metadata(live_session_id, shared_runtime_url=_shared_runtime_url(profile_home)),
             track_liveness=str(surface or "").strip().lower() == "desktop")
     except Exception as exc:
         logger.warning("Failed to claim active session slot: %s", exc)
