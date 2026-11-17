@@ -854,7 +854,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             # The turn's own copy settles here too: ``prompt`` wakes on this terminal and its failed
             # branch reports the copy in the request error, so the record must keep the text.
             payload = {"text": result.get("final_response") or "", "outcome": outcome,
-                       "response_reused": result.get("response_reused"), "receipt": True}
+                       "response_reused": result.get("response_reused"), "receipt": True,
+                       "failure_reason": result.get("failure_reason"),
+                       "error_surface": result.get("error_surface"), "admission_id": admission_id}
             await self._finish_reply(session_id, held_id, admission_id, payload)
             async with self._changed:
                 self._terminals[admission_id] = payload

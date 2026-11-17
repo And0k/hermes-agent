@@ -76,9 +76,39 @@ async def test_failed_admission_shows_its_cause_as_one_message_and_in_the_reques
     with pytest.raises(acp.RequestError) as caught:
         await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
     messages = editor_messages(agent)
-    assert [message.content.text for message in messages] == [COPY]
+    assert len(messages) == 1 and messages[0].content.text.startswith(COPY)
     assert len({message.message_id for message in messages}) == 1
     assert (caught.value.code, str(caught.value)) == (-32603, COPY)
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_message_carries_its_structured_cause_in_a_details_block():
+    """The machine verdict the editor's failure card drops (it keeps class/message/code only) is
+    rendered into the turn's own message as a collapsible block, so the reader opens the data
+    itself — no file is written and the error message stays a plain sentence."""
+    agent = agent_with_admission()
+    await agent._project({'session_id': 's', 'type': 'message.complete', 'admission_id': 'current',
+                          'payload': {'outcome': 'failed', 'text': COPY, 'admission_id': 'current',
+                                      'failure_reason': 'launch_credentials_unavailable',
+                                      'error_surface': {'layer': 'gateway',
+                                                        'code': 'launch_credentials_unavailable',
+                                                        'retryable': False}}})
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    message = editor_messages(agent)[0].content.text
+    assert message.startswith(COPY) and '<details><summary>Failure details</summary>' in message
+    assert 'launch_credentials_unavailable' in message and '"retryable": false' in message
+    assert message.count('<details>') == 1
+    assert str(caught.value) == COPY
+
+
+@pytest.mark.asyncio
+async def test_successful_turn_message_carries_no_failure_details():
+    """Only a failed turn gets the block: a settled reply is the reply alone."""
+    agent = agent_with_admission()
+    await complete(agent, 'current', 'completed', 'The answer')
+    await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert '<details>' not in editor_messages(agent)[0].content.text
 
 
 @pytest.mark.asyncio
@@ -89,7 +119,8 @@ async def test_failed_admission_settled_without_copy_still_says_why():
     await complete(agent, 'current', 'failed', '')
     with pytest.raises(acp.RequestError) as caught:
         await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
-    assert [message.content.text for message in editor_messages(agent)] == [FAILED_TURN_FALLBACK_COPY]
+    assert next(message.content.text for message in editor_messages(agent)).startswith(
+        FAILED_TURN_FALLBACK_COPY)
     assert str(caught.value) == FAILED_TURN_FALLBACK_COPY
 
 
@@ -105,12 +136,15 @@ async def test_failed_admission_recovered_from_a_receipt_keeps_its_cause():
             # terminal outcome, ``prompt.receipt`` adds the recorded result.
             return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed'}
         return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed',
-                'result': {'final_response': COPY}}
+                'result': {'final_response': COPY, 'failure_reason': 'launch_credentials_unavailable',
+                           'error_surface': {'layer': 'gateway', 'code': 'launch_credentials_unavailable',
+                                             'retryable': False}}}
 
     agent._gateway.rpc.side_effect = rpc
     with pytest.raises(acp.RequestError) as caught:
         await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
-    assert [message.content.text for message in editor_messages(agent)] == [COPY]
+    message = editor_messages(agent)[0].content.text
+    assert message.startswith(COPY) and 'launch_credentials_unavailable' in message
     assert str(caught.value) == COPY
 
 

@@ -3,6 +3,8 @@ permission bubbles closed as the in-process agent closed them. Mixed into ``Gate
 (``_conn``, ``_streamed``, ``_segments``, ``_tool_args``, ``_message_ids``, ``_cut``) it reads and updates."""
 from __future__ import annotations
 
+import html
+import json
 import logging
 
 import acp
@@ -33,6 +35,26 @@ def failure_copy(payload):
     """
     text = _text(payload)
     return text if text.strip() else FAILED_TURN_FALLBACK_COPY
+
+
+# The settled fields worth showing under the sentence: the machine verdict an editor's own failure
+# card drops (its model keeps class/message/code only). Everything here is already display-safe —
+# ``error_surface`` is built for rendering and never carries credentials.
+FAILURE_DETAIL_KEYS = ("outcome", "failure_reason", "admission_id", "error_surface")
+
+
+def failure_details_block(payload):
+    """The failed turn's structured verdict as a collapsible block in its message, or ``""``.
+
+    The data is rendered into the message instead of being pointed at: an ACP editor's failure card
+    has no slot for the error's ``data``, and a link can only address a URI, so a ``details`` element
+    is what lets the reader open the verdict with the mouse. Nothing is written to disk.
+    """
+    details = {key: payload[key] for key in FAILURE_DETAIL_KEYS if payload.get(key) not in (None, "")}
+    if not details:
+        return ""
+    body = html.escape(json.dumps(details, ensure_ascii=False, indent=2, default=str), quote=False)
+    return f"\n\n<details><summary>Failure details</summary>\n\n<pre>{body}</pre>\n\n</details>"
 
 
 class GatewayReplyMixin:
@@ -103,7 +125,6 @@ class GatewayReplyMixin:
             text = _text(payload)
             update = self._chunk(sid, text, thought=True) if text else None
         else:
-            import json
             from acp_adapter.events import _build_plan_update_from_todo_result
             todos = payload.get("todos")
             update = _build_plan_update_from_todo_result(json.dumps({"todos": todos})) \
@@ -117,17 +138,25 @@ class GatewayReplyMixin:
             self._segments.setdefault(aid, []).append(streamed)
 
     def _final_remainder(self, aid, payload):
-        """The part of the settled reply the editor has not been shown yet (exactly-once text)."""
+        """The part of the settled reply the editor has not been shown yet (exactly-once text).
+
+        A failed turn's message also carries its structured cause: the failure card an ACP editor
+        draws has no slot for it (T3 Code's ``OrchestrationV2ProviderFailure`` keeps only class,
+        message, code, retryable, resetAt), so the verdict rides the reply the reader can open.
+        """
+        text = self._unseen_reply(aid, payload)
+        if payload.get("outcome") != "failed":
+            return text
+        return (text or failure_copy(payload)) + failure_details_block(payload)
+
+    def _unseen_reply(self, aid, payload):
+        """The settled reply's text this editor has not seen yet, or ``""`` (exactly-once text)."""
         from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 
         text = _text(payload)
         streamed = self._streamed.pop(aid, "")
         shown = self._segments.pop(aid, [])
         cut = self._cut.pop(aid, None)
-        if payload.get("outcome") == "failed" and not text.strip():
-            # A failed turn the owner settled with no reply text needs a body of its own, or the
-            # editor's turn ends with words on the screen that belong to nobody.
-            return failure_copy(payload)
         # Local interrupt status is metadata; ACP carries it in stop_reason.
         if not text or (payload.get("outcome") == "cancelled"
                         and text.startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX)):
