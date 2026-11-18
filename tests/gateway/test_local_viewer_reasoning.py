@@ -161,8 +161,11 @@ async def test_config_get_reports_the_reasoning_display_the_session_streams(tmp_
         await connection.close()
 
 
-@pytest.mark.parametrize(('source', 'projected'), [('acp', True), ('gui', False)])
-def test_only_acp_keeps_the_reasoning_block_in_its_reply_text(monkeypatch, source, projected):
+@pytest.mark.parametrize(('source', 'projected'), [('acp', False), ('gui', False), ('tui', False)])
+def test_no_local_viewer_keeps_the_reasoning_block_in_its_reply_text(monkeypatch, source, projected):
+    """An editor (ACP) session is a local viewer: it streams reasoning as thought chunks and has
+    already painted the reply, so a projected ``💭 **Reasoning:** … {response}`` block appended to
+    that reply shows the answer twice."""
     import gateway.run as gateway_run
     from gateway import session_setting_commands
     from gateway.run_turn_persistence import GatewayTurnPersistenceMixin

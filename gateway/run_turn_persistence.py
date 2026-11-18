@@ -44,16 +44,6 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 
 
-def _acp_launch(runner, source) -> bool:
-    """An editor session: ACP shows no reasoning event yet, so its reply keeps the projected block."""
-    from gateway.session_setting_commands import local_policy
-    from hermes_state_runtime import RuntimeStoreError
-    try:
-        return getattr(local_policy(runner, source), "source", None) == "acp"
-    except RuntimeStoreError:  # a local route with no restored policy is not an editor launch
-        return False
-
-
 class GatewayTurnPersistenceMixin:
     @staticmethod
     def _is_intentional_silence(agent_result, response) -> bool:
@@ -203,9 +193,15 @@ class GatewayTurnPersistenceMixin:
     def _hmwa_prepend_reasoning(self, agent_result, response, source, _intentional_silence):
         """Prepend the last reasoning block when show_reasoning is on for this platform. Mattermost
         requires an explicit per-platform opt-in (scratch text, not final-answer content)."""
-        if source.platform == Platform.LOCAL and not _acp_launch(self, source):
+        if source.platform == Platform.LOCAL:
             # Local viewers receive reasoning.delta through their event stream; projecting it into
             # the final response duplicates it and leaks messaging-platform formatting into Desktop.
+            # Editor (ACP) sessions are local viewers too, whatever ``local_policy`` calls them: the
+            # ACP surface streams reasoning as ``agent_thought_chunk`` and has already painted the
+            # reply as ``message.delta``, so the projected ``… {response}`` tail was appended to a
+            # bubble that held that same response — the answer shown twice, once either side of the
+            # reasoning block (measured on this host: 199 hermes_acp assistant items, first
+            # 2026-11-01, last 2026-11-18).
             return response
         from gateway.run import _load_gateway_config, _platform_config_key, _resolve_gateway_display_bool
         try:
