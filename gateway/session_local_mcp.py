@@ -204,7 +204,8 @@ def _register_editor_servers(scope, servers, names, cwd):
     The failed server's connect cooldown is cleared before the retry: ``_record_connect_failure``
     parks it behind a geometric backoff, and a second pass that skipped it for that cooldown would
     be a retry that never happened — so an unattempted name is logged as such, never counted. One
-    second pass over the missing names only, synchronously: no loop and no second parallel spawn.
+    synchronous second pass of the same set, bounded: no loop, and nothing spawns beside a first
+    attempt because a server that is already up is never a connect candidate.
     """
     from tools import mcp_tool_discovery as _discovery
     configs = _configs(servers, names, cwd)
@@ -222,7 +223,11 @@ def _register_editor_servers(scope, servers, names, cwd):
                        names[i], errors[i] or 'no error recorded', first_pass, _RETRY_WAIT_SEC)
         _discovery._clear_connect_failure(names[i])
     time.sleep(_RETRY_WAIT_SEC)
-    _discovery.register_mcp_servers({names[i]: configs[names[i]] for i in missing})
+    # The WHOLE set again, not just the missing names: a subset pass lets
+    # ``register_connected_into_current_scope`` judge the omitted (still connected) siblings against
+    # the profile's own ``mcp_servers`` config and strip their tool overlay — and an editor server is
+    # never in that config. The servers that are already up are no candidate, so this spawns nothing.
+    _discovery.register_mcp_servers(configs)
     connected = _connected(scope, names)
     retried = [i for i in missing if i in connected or _connect_attempts(names, [i])[i] > attempts[i]]
     unattempted = [names[i] for i in missing if i not in retried]
