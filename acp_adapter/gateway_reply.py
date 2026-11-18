@@ -143,11 +143,15 @@ class GatewayReplyMixin:
         A failed turn's message also carries its structured cause: the failure card an ACP editor
         draws has no slot for it (T3 Code's ``OrchestrationV2ProviderFailure`` keeps only class,
         message, code, retryable, resetAt), so the verdict rides the reply the reader can open.
+
+        A copy this editor has already shown is delivered — repeating it would say the same refusal
+        twice — so only a turn that settled with no text at all gets its sentence supplied here.
         """
         text = self._unseen_reply(aid, payload)
         if payload.get("outcome") != "failed":
             return text
-        return (text or failure_copy(payload)) + failure_details_block(payload)
+        sentence = text or ("" if _text(payload).strip() else FAILED_TURN_FALLBACK_COPY)
+        return sentence + failure_details_block(payload)
 
     def _unseen_reply(self, aid, payload):
         """The settled reply's text this editor has not seen yet, or ``""`` (exactly-once text)."""

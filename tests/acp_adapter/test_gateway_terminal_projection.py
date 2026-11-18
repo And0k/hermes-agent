@@ -125,6 +125,23 @@ async def test_failed_admission_settled_without_copy_still_says_why():
 
 
 @pytest.mark.asyncio
+async def test_a_copy_the_editor_already_streamed_is_not_shown_twice():
+    """A failed turn whose own text already reached the editor says it once: what follows the
+    streamed copy is the verdict alone, so the reader meets one refusal sentence, not two."""
+    agent = agent_with_admission()
+    # The turn streamed its own text (a delta), then settled failed with that same text as its final.
+    await agent._project({'session_id': 's', 'type': 'message.delta', 'admission_id': 'current',
+                          'payload': {'text': COPY}})
+    await complete(agent, 'current', 'failed', COPY)
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    messages = [message.content.text for message in editor_messages(agent)]
+    assert sum(text.count(COPY) for text in messages) == 1
+    assert '<details>' not in messages[0] and '<details>' in messages[-1]
+    assert str(caught.value) == COPY
+
+
+@pytest.mark.asyncio
 async def test_failed_admission_recovered_from_a_receipt_keeps_its_cause():
     """A retried submit whose turn already settled reads the copy off the receipt's result, so the
     refusal names the same cause as the live completion would."""
