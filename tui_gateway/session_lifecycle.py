@@ -89,7 +89,7 @@ def _shared_runtime_url(profile_home: str | Path | None) -> str | None:
         if profile_home is not None and Path(profile_home).resolve() != Path(get_hermes_home()).resolve():
             return None
         return url
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unreadable owner runtime degrades to None (nothing to advertise); raising would cost the caller a session attach for a cosmetic field
         return None
 
 
