@@ -1,7 +1,8 @@
 """The gateway owns each session's editor MCP servers as session state (#134889 ACP-8/ACP-10).
 
 A changed editor list re-freezes through one owner path (equal schemas keep the manifest), and a
-viewed session keeps its connections between executions instead of respawning them per turn.
+viewed session keeps its connections between executions instead of respawning them per turn. A
+connect that answered nothing costs one bounded retry, not the turn.
 """
 import asyncio
 import json
@@ -119,3 +120,52 @@ def test_store_payload_carries_only_the_fingerprint(server_spec):
         validate_action('editor_mcp', {'mcp_servers': [server_spec]})
     branch, _ = private_mutation_payload('branch', {'mcp_servers': [server_spec]})
     validate_action('branch', branch)
+
+
+def test_one_cancelled_connect_is_retried_once_and_the_session_keeps_its_tools(
+        server_spec, tmp_path, monkeypatch, caplog):
+    """A connect cancelled by its own neighbours (a busy host, a handshake that ran out of time)
+    must not cost the turn: one retry, and the tools are there."""
+    import logging
+
+    from tools import mcp_tool_discovery as discovery
+    from tools.registry import registry
+
+    authority = owner()
+    p = policy(authority, 'retried', server_spec, tmp_path)  # built before the flaky patch: it connects
+    real = discovery._discover_and_register_server
+    calls = []
+
+    async def flaky(name, config):
+        calls.append(name)
+        if len(calls) == 1:
+            raise asyncio.CancelledError()
+        return await real(name, config)
+
+    monkeypatch.setattr(discovery, '_discover_and_register_server', flaky)
+    caplog.set_level(logging.WARNING, logger='gateway.session_local_mcp')
+    with policy_scope(p, authority=authority):
+        names = [n for n in registry.get_all_tool_names() if n.startswith('mcp__')]
+        assert len(names) == 1, 'the retried connect never registered the server'
+        assert 'PRIVATE_A' in registry.dispatch(names[0], {})
+    assert len(calls) == 2, 'the first pass failed and exactly one retry followed'
+    retries = [r for r in caplog.records if 'retrying once' in r.getMessage()]
+    assert len(retries) == 1, f'one retry line, got {[r.getMessage() for r in retries]}'
+
+
+def test_a_server_that_never_connects_is_named_in_the_refusal(server_spec, tmp_path, monkeypatch):
+    from tools import mcp_tool_discovery as discovery
+
+    authority = owner()
+    p = policy(authority, 'dead', server_spec, tmp_path)
+
+    async def never(name, config):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(discovery, '_discover_and_register_server', never)
+    with pytest.raises(RuntimeStoreError, match='acp_mcp_discovery_failed') as refused:
+        with policy_scope(p, authority=authority):
+            pass
+    # The editor's own server name, not the ledger tag, and the field the client may act on.
+    assert 'same-editor-name' in refused.value.detail
+    assert refused.value.field == 'editor.mcp_servers'

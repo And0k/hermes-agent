@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import threading
+import time
 import uuid
 
 from hermes_state_runtime import RuntimeStoreError
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 PRIVATE_KEY = ('editor_mcp',)
 _HELD_LOCK = threading.Lock()
 _RELIST_TIMEOUT = 5  # seconds an admission start waits on a held server's tools/list
+_RETRY_WAIT_SEC = 0.5  # seconds between the first discovery pass and its one retry
 
 
 def _json(value):
@@ -179,13 +181,63 @@ def _disconnect(held, scope):
     held.fingerprint = None
 
 
+def _connect_errors(scope, names, indexes):
+    """``{index: recorded connect error}`` for *indexes* of *names* — the text the summary and the
+    per-server WARNING carry, ``None`` when the pass never attempted one."""
+    from tools.mcp_tool import _server_connect_errors
+    from tools.mcp_tool_scope import _server_key
+    return {i: _server_connect_errors.get(_server_key(names[i], scope)) for i in indexes}
+
+
+def _connect_attempts(names, indexes):
+    """``{index: consecutive failed connects}``: a value that grows between two reads is the only
+    proof a second pass actually attempted the server."""
+    from tools.mcp_tool import _server_connect_failures
+    from tools.mcp_tool_scope import _server_key
+    return {i: _server_connect_failures.get(_server_key(names[i]), 0) for i in indexes}
+
+
+def _register_editor_servers(scope, servers, names, cwd):
+    """Connect the servers the manifest was frozen with, retrying the ones that did not answer once.
+    Returns the indexes connected afterwards.
+
+    The failed server's connect cooldown is cleared before the retry: ``_record_connect_failure``
+    parks it behind a geometric backoff, and a second pass that skipped it for that cooldown would
+    be a retry that never happened — so an unattempted name is logged as such, never counted. One
+    second pass over the missing names only, synchronously: no loop and no second parallel spawn.
+    """
+    from tools import mcp_tool_discovery as _discovery
+    configs = _configs(servers, names, cwd)
+    started = time.monotonic()
+    _discovery.register_mcp_servers(configs)
+    connected = _connected(scope, names)
+    missing = [i for i in names if i not in connected]
+    if not missing:
+        return connected
+    errors = _connect_errors(scope, names, missing)
+    attempts = _connect_attempts(names, missing)
+    first_pass = time.monotonic() - started
+    for i in missing:
+        logger.warning("Editor MCP server %r did not connect (%s) after %.1fs; retrying once in %.1fs",
+                       names[i], errors[i] or 'no error recorded', first_pass, _RETRY_WAIT_SEC)
+        _discovery._clear_connect_failure(names[i])
+    time.sleep(_RETRY_WAIT_SEC)
+    _discovery.register_mcp_servers({names[i]: configs[names[i]] for i in missing})
+    connected = _connected(scope, names)
+    retried = [i for i in missing if i in connected or _connect_attempts(names, [i])[i] > attempts[i]]
+    unattempted = [names[i] for i in missing if i not in retried]
+    if unattempted:
+        logger.warning("Editor MCP server(s) %s were not retried: already connecting or still in a "
+                       "retry cooldown", ", ".join(map(repr, unattempted)))
+    return connected
+
+
 @contextmanager
 def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
     """Yield ``(schemas, connected indexes)`` inside the session's tool scope. Only ``partial`` (a
     selection being frozen) may leave a server out; an execution needs every server its manifest
     was frozen with. A held connection is reused; the last borrower closes it unless a viewer remains."""
     from tools.registry import registry, session_tool_scope
-    from tools.mcp_tool_discovery import register_mcp_servers
     held = _held(authority, scope)
     # The cwd too: stdio servers run in it, so a committed workspace move respawns them there.
     wanted = fingerprint([servers, cwd])
@@ -199,13 +251,15 @@ def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
                 _disconnect(held, scope)
             connected = _connected(scope, names)
             if len(connected) != len(names):
-                register_mcp_servers(_configs(servers, names, cwd))
-                connected = _connected(scope, names)
+                connected = _register_editor_servers(scope, servers, names, cwd)
             held.fingerprint = wanted
             held.users += 1
         try:
             if len(connected) != len(names) and not partial:
-                raise RuntimeStoreError('acp_mcp_discovery_failed')
+                missing = [servers[i].get('name') or names[i] for i in names if i not in connected]
+                raise RuntimeStoreError(
+                    'acp_mcp_discovery_failed', field='editor.mcp_servers',
+                    detail=f"editor server(s) {', '.join(map(repr, missing))} did not connect")
             toolsets = {f'mcp-{names[i]}' for i in connected}
             tools = [n for n in registry.get_all_tool_names() if registry.get_toolset_for_tool(n) in toolsets]
             yield {n: registry.get_schema(n) for n in sorted(tools)}, connected
