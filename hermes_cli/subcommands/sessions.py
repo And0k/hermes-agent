@@ -43,60 +43,51 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
     _flag(refresh, "--json", help="Machine-readable output")
 
 
-def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
-    """Attach the ``sessions`` subcommand to ``subparsers``."""
-    sessions_parser = subparsers.add_parser(
-        "sessions", help="Manage session history (list, rename, export, prune, delete)",
-        description="View and manage the SQLite session store")
-    sessions_subparsers = sessions_parser.add_subparsers(dest="sessions_action")
+_FILTER_ARGS = (
+    ("--newer-than", dict(metavar="AGE", help="Only match sessions active within the last AGE "
+        "(e.g. '5h', '2d') or after an ISO timestamp")),
+    ("--before", dict(metavar="TIME", help="Only match sessions started before TIME "
+        "(duration ago like '5h', or ISO timestamp like '2026-07-05 14:30')")),
+    ("--after", dict(metavar="TIME", help="Only match sessions started at/after TIME "
+        "(duration ago like '5h', or ISO timestamp)")),
+    ("--source", dict(help="Only match sessions from this source")),
+    ("--title", dict(help="Only match sessions whose title contains this substring")),
+    ("--end-reason", dict(help="Only match sessions with this end reason")),
+    ("--cwd", dict(help="Only match sessions whose working directory is under this path")),
+    ("--min-messages", dict(type=int, help="Only match sessions with >= N messages")),
+    ("--max-messages", dict(type=int, help="Only match sessions with <= N messages")),
+    ("--model", dict(help="Only match sessions whose model name contains this substring "
+        "(e.g. 'sonnet', 'gpt-5', 'hermes')")),
+    ("--provider", dict(help="Only match sessions billed through this provider "
+        "(e.g. openrouter, anthropic, nous)")),
+    ("--user", dict(help="Only match sessions from this user ID")),
+    ("--chat-id", dict(help="Only match sessions from this chat/channel ID")),
+    ("--chat-type", dict(help="Only match sessions with this chat type (e.g. dm, group)")),
+    ("--branch", dict(help="Only match sessions whose git branch contains this substring")),
+    ("--min-tokens", dict(type=int,
+        help="Only match sessions with >= N total tokens (input+output)")),
+    ("--max-tokens", dict(type=int,
+        help="Only match sessions with <= N total tokens (input+output)")),
+    ("--min-cost", dict(type=float,
+        help="Only match sessions costing >= N USD (actual or estimated)")),
+    ("--max-cost", dict(type=float,
+        help="Only match sessions costing <= N USD (actual or estimated)")),
+    ("--min-tool-calls", dict(type=int, help="Only match sessions with >= N tool calls")),
+    ("--max-tool-calls", dict(type=int, help="Only match sessions with <= N tool calls")),
+    ("--dry-run", dict(action="store_true",
+        help="List matching sessions without changing anything")))
 
-    sessions_list = sessions_subparsers.add_parser("list", help="List recent sessions")
-    sessions_list.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
-    sessions_list.add_argument("--limit", type=int, default=20, help="Max sessions to show")
-    sessions_list.add_argument("--workspace", metavar="NEEDLE",
-        help="Only sessions in one workspace: a git repo root or project dir "
-        "(matched by path substring or basename).")
 
-    _filter_args = (
-        ("--newer-than", dict(metavar="AGE", help="Only match sessions active within the last AGE "
-            "(e.g. '5h', '2d') or after an ISO timestamp")),
-        ("--before", dict(metavar="TIME", help="Only match sessions started before TIME "
-            "(duration ago like '5h', or ISO timestamp like '2026-07-05 14:30')")),
-        ("--after", dict(metavar="TIME", help="Only match sessions started at/after TIME "
-            "(duration ago like '5h', or ISO timestamp)")),
-        ("--source", dict(help="Only match sessions from this source")),
-        ("--title", dict(help="Only match sessions whose title contains this substring")),
-        ("--end-reason", dict(help="Only match sessions with this end reason")),
-        ("--cwd", dict(help="Only match sessions whose working directory is under this path")),
-        ("--min-messages", dict(type=int, help="Only match sessions with >= N messages")),
-        ("--max-messages", dict(type=int, help="Only match sessions with <= N messages")),
-        ("--model", dict(help="Only match sessions whose model name contains this substring "
-            "(e.g. 'sonnet', 'gpt-5', 'hermes')")),
-        ("--provider", dict(help="Only match sessions billed through this provider "
-            "(e.g. openrouter, anthropic, nous)")),
-        ("--user", dict(help="Only match sessions from this user ID")),
-        ("--chat-id", dict(help="Only match sessions from this chat/channel ID")),
-        ("--chat-type", dict(help="Only match sessions with this chat type (e.g. dm, group)")),
-        ("--branch", dict(help="Only match sessions whose git branch contains this substring")),
-        ("--min-tokens", dict(type=int,
-            help="Only match sessions with >= N total tokens (input+output)")),
-        ("--max-tokens", dict(type=int,
-            help="Only match sessions with <= N total tokens (input+output)")),
-        ("--min-cost", dict(type=float,
-            help="Only match sessions costing >= N USD (actual or estimated)")),
-        ("--max-cost", dict(type=float,
-            help="Only match sessions costing <= N USD (actual or estimated)")),
-        ("--min-tool-calls", dict(type=int, help="Only match sessions with >= N tool calls")),
-        ("--max-tool-calls", dict(type=int, help="Only match sessions with <= N tool calls")),
-        ("--dry-run", dict(action="store_true",
-            help="List matching sessions without changing anything")))
+def _add_filter_args(p, default_older_help) -> None:
+    """The time/source/content filter flags ``prune``, ``archive`` and ``export`` share."""
+    p.add_argument("--older-than", metavar="AGE", help=default_older_help)
+    for flag, kw in _FILTER_ARGS:
+        p.add_argument(flag, **kw)
+    add_yes_flag(p, "Skip confirmation")
 
-    def _add_session_filter_args(p, default_older_help):
-        p.add_argument("--older-than", metavar="AGE", help=default_older_help)
-        for flag, kw in _filter_args:
-            p.add_argument(flag, **kw)
-        add_yes_flag(p, "Skip confirmation")
 
+def _add_export_parser(sessions_subparsers) -> None:
+    """``sessions export``: the largest flag set of the group, kept out of the builder's body."""
     sessions_export = sessions_subparsers.add_parser(
         "export", help="Export sessions to JSONL, Markdown, or QMD")
     sessions_export.add_argument("output", nargs="?", metavar="OUTPUT",
@@ -118,7 +109,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="Export only a filtered view (user-prompts: one prompt record "
             "per line for jsonl, headed sections for md)")
     sessions_export.add_argument("--session-id", help="Session ID or unique prefix to export")
-    _add_session_filter_args(
+    _add_filter_args(
         sessions_export, "Only export sessions older than AGE (duration like '5h'/'2d', "
         "bare number of days, or an ISO timestamp). Filtered exports include pinned and archived "
         "sessions, so they back up everything a matching prune could delete")
@@ -130,13 +121,11 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="md/qmd only: after verified single-session export, delete that session (needs --yes)")
     _flag(sessions_export, "--force", help="md/qmd only: overwrite an existing export file")
 
-    sessions_delete = sessions_subparsers.add_parser("delete", help="Delete a specific session")
-    sessions_delete.add_argument("session_id", help="Session ID to delete")
-    add_yes_flag(sessions_delete, "Skip confirmation")
 
+def _add_prune_parser(sessions_subparsers) -> None:
     sessions_prune = sessions_subparsers.add_parser(
         "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
-    _add_session_filter_args(
+    _add_filter_args(
         sessions_prune, "Delete sessions older than AGE — days if bare number, or a duration "
         "like '5h'/'2d'/'1w', or an ISO timestamp (bare prune with no filters "
         "defaults to 90 days; any filter matches all ages)")
@@ -152,9 +141,32 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     _flag(sessions_prune, "--force",
         help="With no gateway running: run even while another Hermes process (Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped. With the gateway running, prune always goes through it")
 
+
+def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
+    """Attach the ``sessions`` subcommand to ``subparsers``."""
+    sessions_parser = subparsers.add_parser(
+        "sessions", help="Manage session history (list, rename, export, prune, delete)",
+        description="View and manage the SQLite session store")
+    sessions_subparsers = sessions_parser.add_subparsers(dest="sessions_action")
+
+    sessions_list = sessions_subparsers.add_parser("list", help="List recent sessions")
+    sessions_list.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
+    sessions_list.add_argument("--limit", type=int, default=20, help="Max sessions to show")
+    sessions_list.add_argument("--workspace", metavar="NEEDLE",
+        help="Only sessions in one workspace: a git repo root or project dir "
+        "(matched by path substring or basename).")
+
+    _add_export_parser(sessions_subparsers)
+
+    sessions_delete = sessions_subparsers.add_parser("delete", help="Delete a specific session")
+    sessions_delete.add_argument("session_id", help="Session ID to delete")
+    add_yes_flag(sessions_delete, "Skip confirmation")
+
+    _add_prune_parser(sessions_subparsers)
+
     sessions_archive = sessions_subparsers.add_parser(
         "archive", help="Bulk-archive (soft-hide) sessions matching filters — no deletion")
-    _add_session_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
+    _add_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
                              "bare number of days, or ISO timestamp)")
     _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
 
