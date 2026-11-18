@@ -24,17 +24,27 @@ FAILED_TURN_FALLBACK_COPY = (
     "This turn failed before it could answer, so nothing here is a reply. "
     "Send it again, or start a new session if it fails the same way."
 )
+# A failed turn that recorded its own cause but no copy: the gateway's pre-turn failures put the
+# exception's class and message in the result's ``error`` (an editor server that did not connect,
+# a launch credential that is gone) and never in ``final_response``.
+FAILED_TURN_CAUSE_LEAD = "This turn failed before it could answer: "
 
 
 def failure_copy(payload):
-    """The readable cause of a failed turn: the copy the owner settled it with (its ``final_response``).
+    """The readable cause of a failed turn: the copy the owner settled it with (its ``final_response``),
+    else the cause the result recorded.
 
     An ACP editor reports a refused prompt by the JSON-RPC error message alone (T3 Code reads
     ``AcpRequestError.errorMessage`` and never ``data``), so this text is the only place a failure's
     cause can reach the owner as a sentence.
     """
     text = _text(payload)
-    return text if text.strip() else FAILED_TURN_FALLBACK_COPY
+    if text.strip():
+        return text
+    cause = payload.get("error")
+    if isinstance(cause, str) and cause.strip():
+        return FAILED_TURN_CAUSE_LEAD + cause.strip()[:500]
+    return FAILED_TURN_FALLBACK_COPY
 
 
 # The settled fields worth showing under the sentence: the machine verdict an editor's own failure

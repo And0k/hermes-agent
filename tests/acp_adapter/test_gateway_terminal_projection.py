@@ -6,7 +6,7 @@ import acp
 import pytest
 from acp.schema import TextContentBlock
 
-from acp_adapter.gateway_reply import FAILED_TURN_FALLBACK_COPY
+from acp_adapter.gateway_reply import FAILED_TURN_CAUSE_LEAD, FAILED_TURN_FALLBACK_COPY
 from acp_adapter.gateway_server import GatewayACPAgent
 
 # What a refused turn (``agent.turn_failure_copy.launch_credentials_copy``) carries as the cause.
@@ -146,6 +146,56 @@ async def test_failed_admission_recovered_from_a_receipt_keeps_its_cause():
     message = editor_messages(agent)[0].content.text
     assert message.startswith(COPY) and 'launch_credentials_unavailable' in message
     assert str(caught.value) == COPY
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_without_copy_names_the_cause_it_recorded():
+    """A turn that died before the agent ran has no ``final_response``, only the result's ``error``
+    (``record_unexecuted_failure``): the refusal must name that cause, not fall back to the generic
+    apology. Measured from a lost ACP turn whose cause was ``acp_mcp_discovery_failed``."""
+    cause = ("RuntimeStoreError: acp_mcp_discovery_failed "
+             "(editor.mcp_servers: editor server(s) 't3-code' did not connect)")
+    agent = agent_with_admission()
+    await agent._project({'session_id': 's', 'type': 'message.complete', 'admission_id': 'current',
+                          'payload': {'outcome': 'failed', 'text': '', 'admission_id': 'current',
+                                      'error': cause}})
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    message = editor_messages(agent)[0].content.text
+    assert message.startswith(FAILED_TURN_CAUSE_LEAD) and cause in message
+    assert str(caught.value) == FAILED_TURN_CAUSE_LEAD + cause
+    assert FAILED_TURN_FALLBACK_COPY not in message
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_recovered_failure_keeps_the_cause_it_recorded():
+    """The same cause rides a receipt: a retried submit reads it off the recorded result."""
+    cause = "RuntimeStoreError: acp_mcp_discovery_failed (editor.mcp_servers: 't3-code' did not connect)"
+    agent = agent_with_admission()
+
+    async def rpc(method, **_kwargs):
+        if method == 'prompt.submit':
+            return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed'}
+        return {'admission_id': 'a1', 'status': 'terminal', 'outcome': 'failed',
+                'result': {'final_response': '', 'error': cause}}
+
+    agent._gateway.rpc.side_effect = rpc
+    with pytest.raises(acp.RequestError) as caught:
+        await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
+    assert str(caught.value) == FAILED_TURN_CAUSE_LEAD + cause
+
+
+def test_a_local_failure_names_its_exception_and_its_detail():
+    """``exception_cause`` is what the gateway records for a local operator's failed turn: the class,
+    the message, and the refusal's ``field``/``detail`` — the server a discovery refusal names."""
+    from agent.turn_failure_copy import exception_cause
+    from hermes_state_runtime import RuntimeStoreError
+
+    refusal = RuntimeStoreError('acp_mcp_discovery_failed', field='editor.mcp_servers',
+                                detail="editor server(s) 't3-code' did not connect")
+    assert exception_cause(refusal) == ("RuntimeStoreError: acp_mcp_discovery_failed "
+                                        "(editor.mcp_servers: editor server(s) 't3-code' did not connect)")
+    assert exception_cause(TimeoutError('slow')) == 'TimeoutError: slow'
 
 
 @pytest.mark.asyncio

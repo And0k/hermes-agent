@@ -65,6 +65,23 @@ def test_free_tier_at_capacity_turn_completes_with_its_own_surface(platform):
     assert complete['error_surface']['message'] == 'The free tier is full right now.'
 
 
+def test_a_pre_turn_failure_rides_the_completion_as_its_cause():
+    """A turn the runner refused before the agent ran has no ``final_response`` — its cause is the
+    result's ``error`` (``record_unexecuted_failure``). It rides ``message.complete.error`` because
+    the editor prints that cause as the refused prompt's only readable sentence."""
+    from gateway.session_settlement_recovery import completion_payload
+    row = {'admission_id': 'a1', 'request_id': 'r1', 'payload': {'text': 'hi'}}
+    cause = ("RuntimeStoreError: acp_mcp_discovery_failed "
+             "(editor.mcp_servers: editor server(s) 't3-code' did not connect)")
+    captured = {'result': {'final_response': '', 'messages': [], 'failed': True, 'completed': False,
+                           'error': cause}}
+    complete = completion_payload(row, {'outcome': 'failed'}, '', captured)
+    assert complete['status'] == 'error' and complete['error'] == cause
+    assert 'error' not in completion_payload(row, {'outcome': 'completed'}, 'the answer', {})
+    long_cause = {'result': {'final_response': '', 'failed': True, 'error': 'x' * 900}}
+    assert len(completion_payload(row, {'outcome': 'failed'}, '', long_cause)['error']) == 500
+
+
 def test_rate_limited_turn_completes_with_rate_limit_and_reset_time():
     from tui_gateway.contracts.registry import EVENTS
 
