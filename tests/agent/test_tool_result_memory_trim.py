@@ -19,7 +19,7 @@ from tests.agent.test_start_order_gate import (
 
 def _agent_returning(monkeypatch, payload):
     agent = _make_agent(monkeypatch)
-    agent._trim_after_tool_batch = False  # _set_defaults (agent_init._CONTROL_STATE) does this on a real AIAgent
+    agent._trim_after_tool_batch = False  # _set_defaults (agent_init_state._CONTROL_STATE) does this on a real AIAgent
     agent._tool_guardrails = MagicMock()
     agent._tool_guardrails.before_call = lambda name, args: MagicMock(allows_execution=True)
     agent._invoke_tool = MagicMock(return_value=payload)
