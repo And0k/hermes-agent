@@ -324,6 +324,21 @@ def _get_connected_server_for_call(server_name: str) -> Optional[_core.MCPServer
         return _core._servers.get(key)
 
 
+def _missed_handshake_deadline(name: str, config: dict, exc: BaseException) -> Optional[TimeoutError]:
+    """The connect's own budget expiry, when that is what *exc* really is — else ``None``.
+
+    ``asyncio.wait_for`` cancels the handshake when ``connect_timeout`` runs out, but the SDK's
+    anyio stdio task group re-raises that cancellation as a bare ``CancelledError`` while the
+    expiry's ``TimeoutError`` becomes its ``__context__``. Reported verbatim it reads as "someone
+    cancelled us" — indistinguishable from a shutdown or a turn cancel, and a lost ACP turn looked
+    like a cross-scope teardown. A real task cancellation carries no such context.
+    """
+    if not (isinstance(exc, asyncio.CancelledError) and isinstance(exc.__context__, TimeoutError)):
+        return None
+    budget = float(config.get("connect_timeout", _core._DEFAULT_CONNECT_TIMEOUT))
+    return TimeoutError(f"MCP server '{name}': handshake did not complete within {budget:g}s")
+
+
 async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     """Connect one server, register its tools; return the registered names."""
     # The claim fires inside _connect_server while this frame is suspended (list, not nonlocal).
@@ -332,7 +347,7 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     try:
         server = await asyncio.wait_for(_connect_server(name, config),
                                         timeout=config.get("connect_timeout", _core._DEFAULT_CONNECT_TIMEOUT))
-    except BaseException:
+    except BaseException as exc:
         server = claimed[0] if claimed else None
         task = server._task if server is not None else None
         task_cancelling = task.cancelling() if task is not None and hasattr(task, "cancelling") else 0
@@ -342,6 +357,9 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
             _adopt_server(name, server)
         elif server is not None:
             await server.shutdown()
+        deadline = _missed_handshake_deadline(name, config, exc)
+        if deadline is not None:
+            raise deadline from exc
         raise
     finally:
         _core._connect_server_claim.reset(claim_token)
