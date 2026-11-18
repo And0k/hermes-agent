@@ -48,7 +48,8 @@ failure. That message also carries the turn's structured verdict
 (`failure_reason`, `error_surface`, `admission_id`) as a `<details>` block built
 by `gateway_reply.failure_details_block`: an editor's failure card keeps only its
 own class/message/code, so the machine-readable cause is rendered into the reply
-the reader opens instead of being referred to. Ordinary completion still returns
+the reader opens instead of being referred to. A copy the editor already streamed
+is not repeated — that frame carries the block alone. Ordinary completion still returns
 `end_turn`. Cancellation while
 waiting for the model suppresses the local `Operation interrupted: waiting for
 model response` status message; actual partial assistant text remains visible.
