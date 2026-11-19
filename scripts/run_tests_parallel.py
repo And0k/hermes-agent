@@ -4,7 +4,8 @@
 The minimum-viable replacement for pytest-xdist + a subprocess-isolation
 plugin. Discovers test files under ``tests/`` (excluding integration/e2e
 unless explicitly requested), then runs one ``python -m pytest <file>``
-subprocess per file, with bounded parallelism (default: ``os.cpu_count()``).
+subprocess per file, with bounded parallelism (default: half the cores, so a
+run leaves the machine usable for everything else on it).
 
 Why per-file rather than per-test?
     Per-test spawn overhead (~250ms × 17k tests = 70min CPU minimum)
@@ -34,7 +35,7 @@ Usage:
     pytest failure. Tokens after ``--`` are never validated.
 
 Environment:
-    HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count())
+    HERMES_TEST_WORKERS  Override worker count (default: half the cores)
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
@@ -152,6 +153,20 @@ _DEFAULT_FILE_TIMEOUT_SECONDS = 300.0
 # a row on the same runner, which is exactly the definition of a flake).
 # Set to 0 to disable (env: HERMES_TEST_FILE_RETRIES).
 _DEFAULT_FILE_RETRIES = 1
+
+
+def _default_workers() -> int:
+    """How many files one run may have in the air at once.
+
+    Half the cores, not all of them. The runner shares its machine with the
+    editor, the compositor and whatever else the owner has open, so a suite at
+    full width does not finish sooner — measured on four cores, a second suite
+    beside the first doubled both wall times and pushed the slowest files into
+    the per-file cap, which reads as a false failure. ``HERMES_TEST_WORKERS``
+    or ``-j`` still asks for a different number on purpose.
+    """
+    return max(1, (os.cpu_count() or 4) // 2)
+
 
 # Duration cache: maps relative file paths to last-observed subprocess
 # wall-clock seconds. Used by ``--slice`` to distribute files across
@@ -1253,8 +1268,11 @@ def main() -> int:
         "-j",
         "--jobs",
         type=int,
-        default=int(os.environ.get("HERMES_TEST_WORKERS") or (os.cpu_count() or 4)),
-        help="Parallel worker count (default: $HERMES_TEST_WORKERS or cpu_count)",
+        default=int(os.environ.get("HERMES_TEST_WORKERS") or _default_workers()),
+        help=(
+            "Parallel worker count (default: $HERMES_TEST_WORKERS or half the "
+            "cores, so a run leaves the machine usable)"
+        ),
     )
     parser.add_argument(
         "--paths",
