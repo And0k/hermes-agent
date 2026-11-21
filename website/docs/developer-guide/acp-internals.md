@@ -42,7 +42,12 @@ bare tool code: an ACP editor renders a refused prompt by the JSON-RPC error
 message alone (T3 Code shows `AcpRequestError.errorMessage` and ignores `data`),
 so the copy is what makes a failed turn say why. The same copy is projected
 first as the turn's assistant message, so an editor that keeps the text still
-shows it; a failed turn the gateway settled with no text gets
+shows it; a failed turn the gateway settled with no copy names the cause it
+recorded instead (`completion_payload` carries the result's `error`, built by
+`agent.turn_failure_copy.exception_cause` as the exception's class, message and
+its `field`/`detail` — so a refused editor server reads as
+`RuntimeStoreError: acp_mcp_discovery_failed (editor.mcp_servers: …)` rather
+than a log hunt), and only a turn with neither gets
 `gateway_reply.FAILED_TURN_FALLBACK_COPY` in both places rather than a silent
 failure. That message also carries the turn's structured verdict
 (`failure_reason`, `error_surface`, `admission_id`) as a `<details>` block built

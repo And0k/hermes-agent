@@ -23,6 +23,23 @@ SITE_FAILURE_CODES = frozenset({
 })
 
 
+def exception_cause(error: Any) -> str:
+    """``"Class: message"`` for a turn that died outside the agent loop, plus the refusal's own
+    ``detail`` when it carries one: the local operator's cause, never the chat apology.
+
+    A ``RuntimeStoreError`` keeps its reason as the message and the check that fired as ``field``
+    and ``detail`` (``acp_mcp_discovery_failed`` names its editor server there), so dropping them
+    left the reader with a bare code and a log hunt.
+    """
+    data = getattr(error, "data", None)
+    detail = getattr(error, "detail", None) or (data.get("detail") if isinstance(data, dict) else None)
+    field = getattr(error, "field", None) or (data.get("field") if isinstance(data, dict) else None)
+    cause = f"{type(error).__name__}: {error}"
+    if detail:
+        cause += f" ({field}: {detail})" if field else f" ({detail})"
+    return cause
+
+
 def launch_credentials_copy(error: Any) -> str:
     """The refusal for a session whose own launch/route API key changed or is gone (``RuntimeStoreError``
     or an RPC refusal carrying ``field``/``detail``). A session never sends a different key than it

@@ -856,7 +856,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             payload = {"text": result.get("final_response") or "", "outcome": outcome,
                        "response_reused": result.get("response_reused"), "receipt": True,
                        "failure_reason": result.get("failure_reason"),
-                       "error_surface": result.get("error_surface"), "admission_id": admission_id}
+                       "error_surface": result.get("error_surface"), "admission_id": admission_id,
+                       # A pre-turn failure keeps its cause here, not in an empty final_response.
+                       "error": result.get("error")}
             await self._finish_reply(session_id, held_id, admission_id, payload)
             async with self._changed:
                 self._terminals[admission_id] = payload

@@ -71,6 +71,10 @@ def completion_payload(row, settled, response, captured):
             model=str(captured_result.get('model') or ''))
     if isinstance(surface, dict):
         complete['error_surface'] = surface
+    if complete['status'] == 'error' and isinstance(captured_result.get('error'), str) and captured_result['error'].strip():
+        # The cause a failed pre-turn result recorded (a refused editor server, a missing launch
+        # credential): its ``final_response`` is empty, so this is the only text an editor can print.
+        complete['error'] = captured_result['error'][:500]
     if response and captured_result.get('response_reused'):
         complete['response_reused'] = True
     if captured_result.get('local_viewer'):
