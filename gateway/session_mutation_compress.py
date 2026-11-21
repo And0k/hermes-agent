@@ -32,7 +32,7 @@ def compress_request(payload):
 async def prepare_compress(authority, live, payload, prepared):
     from gateway.session_policy import restore_policy, policy_scope
     from agent.context_compressor import ContextCompressor
-    from agent.agent_init import _parse_config_int
+    from agent.agent_init_config import _parse_config_int
     from agent.model_metadata import estimate_request_tokens_rough
     from hermes_cli.partial_compress import (
         rejoin_compressed_head_and_tail, split_history_for_partial_compress, summarize_compress_preview)
