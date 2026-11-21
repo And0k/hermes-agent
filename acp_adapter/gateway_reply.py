@@ -155,12 +155,13 @@ class GatewayReplyMixin:
         message, code, retryable, resetAt), so the verdict rides the reply the reader can open.
 
         A copy this editor has already shown is delivered — repeating it would say the same refusal
-        twice — so only a turn that settled with no text at all gets its sentence supplied here.
+        twice — so only a turn that settled with no text at all gets its sentence supplied here, and
+        that sentence is ``failure_copy``: the cause the owner recorded when it settled nothing.
         """
         text = self._unseen_reply(aid, payload)
         if payload.get("outcome") != "failed":
             return text
-        sentence = text or ("" if _text(payload).strip() else FAILED_TURN_FALLBACK_COPY)
+        sentence = text or ("" if _text(payload).strip() else failure_copy(payload))
         return sentence + failure_details_block(payload)
 
     def _unseen_reply(self, aid, payload):
