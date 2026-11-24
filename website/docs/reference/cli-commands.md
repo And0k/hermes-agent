@@ -1548,10 +1548,18 @@ Manage the fallback provider chain. Fallback providers are tried in order when t
 
 | Subcommand | Description |
 |------------|-------------|
-| `list` (alias: `ls`) | Show the current fallback chain (default when no subcommand) |
+| `list` (alias: `ls`) | Show the current fallback chain (default when no subcommand), tagging each entry `policy` or `manual` |
 | `add` | Pick a provider + model (same picker as `hermes model`) and append to the chain |
+| `add --provider P --model M [--base-url U] [--api-mode X]` | Append one entry without a picker (non-interactive; ideal for scripts and remote hosts) |
+| `sync [--policy PATH] [--dry-run]` | Write a model policy's priority order (`default`, then `fallback`) into `fallback_providers`; `--dry-run` prints the chain and writes nothing |
 | `remove` (alias: `rm`) | Pick an entry to delete from the chain |
 | `clear` | Remove all fallback entries |
+
+`sync` reads `~/.config/hermes-audit/model-policy.json` unless `--policy` names another file. A
+policy entry may be `provider:model`, an object with `provider` and `model`, or a bare model name
+that the policy's own `catalog.models[*].hermes` maps to `provider:model`; a model nothing maps is
+an error naming the model. The entry the live primary already is gets skipped, and a second run
+with an unchanged policy writes nothing.
 
 See [Fallback Providers](../user-guide/features/fallback-providers.md).
 

@@ -1,10 +1,13 @@
 """hermes fallback — manage the fallback provider chain (tried in order when the primary fails).
 
-Subcommands: ``list`` (default), ``add`` (same picker as `hermes model`), ``remove``, ``clear``.
+Subcommands: ``list`` (default), ``add`` (the `hermes model` picker, or ``--provider/--model``),
+``sync`` (materialise a model policy), ``remove``, ``clear``.
 """
 from __future__ import annotations
 
 import copy
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.fallback_config import get_fallback_chain
@@ -18,8 +21,8 @@ _MISSING_ACTIVE_PROVIDER = object()
 
 def _identity(entry: dict[str, Any]):
     """BackendIdentity for a ``{provider, model, base_url?}`` entry."""
-    from agent.backend_identity import BackendIdentity
-    return BackendIdentity.build(provider=entry.get("provider"), model=entry.get("model"), base_url=entry.get("base_url"))
+    from hermes_cli.fallback_policy import entry_identity
+    return entry_identity(entry)
 
 
 def _write_chain(config: dict[str, Any], chain: list[dict[str, Any]]) -> None:
@@ -99,9 +102,14 @@ def _entries(n: int) -> str:
     return f"{n} {'entry' if n == 1 else 'entries'}"
 
 
-def _print_chain(heading: str, chain: list[dict[str, Any]]) -> None:
+def _print_chain(heading: str, chain: list[dict[str, Any]], sources: Optional[dict] = None) -> None:
+    """Print one numbered line per entry; *sources* maps a deployment identity to its tag."""
     print(f"  {heading} ({_entries(len(chain))}):")
-    print("".join(f"    {i}. {_format_entry(entry)}\n" for i, entry in enumerate(chain, 1)))
+    lines = []
+    for i, entry in enumerate(chain, 1):
+        source = (sources or {}).get(_identity(entry))
+        lines.append(f"    {i}. {_format_entry(entry)}{f'  — {source}' if source else ''}\n")
+    print("".join(lines))
 
 
 def _load_chain(empty_message: str):
@@ -124,24 +132,96 @@ def _describe_primary(config: dict[str, Any]) -> Optional[str]:
     return model_cfg.strip() or None if isinstance(model_cfg, str) else None
 
 
+def _policy_sources(policy_arg) -> tuple[set, Optional[Path], Optional[str]]:
+    """``(identities, path, error)`` for the chain the model policy currently yields.
+
+    A missing or broken policy never breaks ``list``: the entries it would have produced simply
+    read as ``manual``, and *error* explains why the comparison was not possible.
+    """
+    from hermes_cli.fallback_policy import PolicyError, derive_chain, entry_identity, load_policy, resolve_policy_path
+    path = resolve_policy_path(policy_arg)
+    try:
+        chain = derive_chain(load_policy(path))
+    except PolicyError as exc:
+        return set(), path, str(exc)
+    return {entry_identity(entry) for entry in chain}, path, None
+
+
 def cmd_fallback_list(args) -> None:
-    """Print the current fallback chain."""
+    """Print the current fallback chain and where each entry came from."""
     config, chain = _load_chain("  No fallback providers configured.")
     if chain is None:
-        print("  Add one with:  hermes fallback add\n")
+        print("  Add one with:  hermes fallback add  (or `hermes fallback sync`)" + "\n")
         return
     print()
     if primary := _describe_primary(config):
         print(f"  Primary:   {primary}\n")
-    _print_chain("Fallback chain", chain)
+    policy_entries, policy_path, policy_error = _policy_sources(getattr(args, "policy", None))
+    sources = {
+        _identity(entry): ("policy" if _identity(entry) in policy_entries else "manual")
+        for entry in chain
+    }
+    _print_chain("Fallback chain", chain, sources)
+    if policy_error:
+        print(f"  Source tags: 'policy' means derived from {policy_path}.  {policy_error}"
+              "  Every entry above therefore reads as manual.\n")
+    else:
+        print(f"  Source tags: 'policy' = derived from {policy_path}; "
+              "'manual' = added by hand or no longer in the policy.\n")
     print("  Tried in order when the primary fails (rate-limit, 5xx, connection errors).")
     print("  Docs: https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers\n")
 
 
+def _manual_entry_from_args(args) -> Optional[dict[str, Any]]:
+    """``{provider, model, base_url?, api_mode?}`` from ``--provider/--model``; None for the picker."""
+    provider = str(getattr(args, "provider", None) or "").strip()
+    model = str(getattr(args, "model", None) or "").strip()
+    if not provider and not model:
+        return None
+    if not provider or not model:
+        print("\n  `hermes fallback add` needs both --provider and --model "
+              "(pass neither to use the `hermes model` picker).\n", file=sys.stderr)
+        raise SystemExit(2)
+    entry: dict[str, Any] = {"provider": provider, "model": model}
+    entry.update({
+        key: value for key in ("base_url", "api_mode")
+        if (value := str(getattr(args, key, None) or "").strip())
+    })
+    return entry
+
+
+def _append_entry(config: dict[str, Any], new_entry: dict[str, Any]) -> bool:
+    """Append *new_entry* to the chain unless it duplicates the primary or an existing entry."""
+    from agent.backend_identity import same_deployment
+    new_ident = _identity(new_entry)
+    primary_entry = _extract_fallback_from_model_cfg(config.get("model"))
+    if primary_entry and same_deployment(_identity(primary_entry), new_ident):
+        print(f"\n  Selected model matches the current primary ({_format_entry(new_entry)}).")
+        print("  A provider cannot be a fallback for itself — no change.")
+        return False
+    chain = _read_chain(config)
+    if any(same_deployment(_identity(existing), new_ident) for existing in chain):
+        print(f"\n  {_format_entry(new_entry)} is already in the fallback chain — skipped.")
+        return False
+    chain.append(new_entry)
+    _write_chain(config, chain)
+    print(f"\n  Added fallback: {_format_entry(new_entry)}")
+    print(f"  Chain is now {_entries(len(chain))} long.\n")
+    print("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.")
+    return True
+
+
 def cmd_fallback_add(args) -> None:
-    """Launch the same picker as `hermes model`, then append the selection to the chain."""
-    from hermes_cli.main import _require_tty, select_provider_and_model
+    """Append a fallback entry — from ``--provider/--model``, or from the `hermes model` picker."""
     from hermes_cli.config import load_config, save_config
+
+    if (manual_entry := _manual_entry_from_args(args)) is not None:
+        config = load_config()
+        if _append_entry(config, manual_entry):
+            save_config(config)
+        return
+
+    from hermes_cli.main import _require_tty, select_provider_and_model
     _require_tty("fallback add")
 
     # Snapshot BEFORE the picker runs; both route stores must be restored on every exit path.
@@ -172,26 +252,50 @@ def cmd_fallback_add(args) -> None:
         print("\n  No fallback added.")
         return
 
-    from agent.backend_identity import same_deployment
-    new_ident = _identity(new_entry)
-    primary_entry = _extract_fallback_from_model_cfg(model_before)
-    if primary_entry and same_deployment(_identity(primary_entry), new_ident):
-        print(f"\n  Selected model matches the current primary ({_format_entry(new_entry)}).")
-        print("  A provider cannot be a fallback for itself — no change.")
-        return
-
     # Reload after primary restoration; picker-created providers/credentials remain.
     final_cfg = load_config()
-    chain = _read_chain(final_cfg)
-    if any(same_deployment(_identity(existing), new_ident) for existing in chain):
-        print(f"\n  {_format_entry(new_entry)} is already in the fallback chain — skipped.")
+    if _append_entry(final_cfg, new_entry):
+        save_config(final_cfg)
+
+
+def cmd_fallback_sync(args) -> None:
+    """Write the model policy's order into ``fallback_providers`` (no picker, no TTY)."""
+    from hermes_cli.config import load_config, save_config
+    from hermes_cli.fallback_policy import (
+        PolicyError, chains_match, derive_chain, drop_primary, load_policy, resolve_policy_path,
+    )
+
+    path = resolve_policy_path(getattr(args, "policy", None))
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        chain = derive_chain(load_policy(path))
+    except PolicyError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        raise SystemExit(2) from None
+
+    config = load_config()
+    primary = _extract_fallback_from_model_cfg(config.get("model"))
+    chain, skipped = drop_primary(chain, primary)
+
+    print(f"\n  Chain from {path}:")
+    if chain:
+        _print_chain("Fallback chain", chain, {_identity(entry): "policy" for entry in chain})
+    else:
+        print("    (no entries — the policy names no fallback model)")
+    for entry in skipped:
+        print(f"  Skipped {_format_entry(entry)} — it is the live primary model.")
+
+    if dry_run:
+        print("\n  Dry run — config.yaml was not touched.\n")
         return
-    chain.append(new_entry)
-    _write_chain(final_cfg, chain)
-    save_config(final_cfg)
-    print(f"\n  Added fallback: {_format_entry(new_entry)}")
-    print(f"  Chain is now {_entries(len(chain))} long.\n")
-    print("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.")
+
+    if chains_match(_read_chain(config), chain):
+        print(f"  Already in sync ({_entries(len(chain))}) — config.yaml was not touched.\n")
+        return
+    _write_chain(config, chain)
+    save_config(config)
+    print(f"\n  Wrote {_entries(len(chain))} to fallback_providers.")
+    print("  Run `hermes fallback list` to view.\n")
 
 
 def cmd_fallback_remove(args) -> None:
@@ -241,12 +345,13 @@ def cmd_fallback(args) -> None:
     handler = _SUBCOMMANDS.get(sub)
     if handler is None:
         print(f"Unknown fallback subcommand: {sub}")
-        print("Use one of: list, add, remove, clear")
+        print("Use one of: list, add, sync, remove, clear")
         raise SystemExit(2)
     handler(args)
 
 
 _SUBCOMMANDS = {
     **dict.fromkeys((None, "", "list", "ls"), cmd_fallback_list), "add": cmd_fallback_add,
+    "sync": cmd_fallback_sync,
     **dict.fromkeys(("remove", "rm"), cmd_fallback_remove), "clear": cmd_fallback_clear,
 }

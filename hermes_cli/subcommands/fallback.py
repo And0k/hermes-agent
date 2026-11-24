@@ -6,6 +6,7 @@ from __future__ import annotations
 def build_fallback_parser(subparsers) -> None:
     """Attach the ``fallback`` subcommand to ``subparsers``."""
     from hermes_cli.fallback_cmd import cmd_fallback
+    from hermes_cli.fallback_policy import DEFAULT_POLICY_PATH
 
     fallback_parser = subparsers.add_parser(
         "fallback", help="Manage fallback providers (tried when the primary model fails)",
@@ -14,11 +15,35 @@ def build_fallback_parser(subparsers) -> None:
             "connection errors.  See: "
             "https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers")
     fallback_subparsers = fallback_parser.add_subparsers(dest="fallback_command")
-    fallback_subparsers.add_parser(
+    list_parser = fallback_subparsers.add_parser(
         "list", aliases=["ls"], help="Show the current fallback chain (default when no subcommand)")
-    fallback_subparsers.add_parser(
+    list_parser.add_argument(
+        "--policy", default=None,
+        help=f"Model policy that tags each entry's source (default: {DEFAULT_POLICY_PATH})")
+    add_parser = fallback_subparsers.add_parser(
         "add",
-        help="Pick a provider + model (same picker as `hermes model`) and append to the chain")
+        help="Append a fallback: the `hermes model` picker, or --provider/--model non-interactively")
+    add_parser.add_argument(
+        "--provider", default=None,
+        help="Provider id for the new entry (requires --model; skips the picker)")
+    add_parser.add_argument(
+        "--model", default=None,
+        help="Model id for the new entry (requires --provider; skips the picker)")
+    add_parser.add_argument(
+        "--base-url", dest="base_url", default=None,
+        help="Endpoint override for the new entry")
+    add_parser.add_argument(
+        "--api-mode", dest="api_mode", default=None,
+        help="API mode for the new entry (e.g. chat_completions)")
+    sync_parser = fallback_subparsers.add_parser(
+        "sync",
+        help="Write the model policy's priority order into fallback_providers (non-interactive)")
+    sync_parser.add_argument(
+        "--policy", default=None,
+        help=f"Path to the model policy JSON (default: {DEFAULT_POLICY_PATH})")
+    sync_parser.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="Print the chain the policy yields and write nothing")
     fallback_subparsers.add_parser(
         "remove", aliases=["rm"], help="Pick an entry to delete from the chain")
     fallback_subparsers.add_parser("clear", help="Remove all fallback entries")

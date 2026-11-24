@@ -27,7 +27,26 @@ The easiest path is the interactive manager:
 hermes fallback
 ```
 
-`hermes fallback` reuses the provider picker from `hermes model` — same provider list, same credential prompts, same validation. Use the subcommands `add`, `list` (alias `ls`), `remove` (alias `rm`), and `clear` to manage the chain. Changes persist under the top-level `fallback_providers:` list in `config.yaml`.
+`hermes fallback` reuses the provider picker from `hermes model` — same provider list, same credential prompts, same validation. Use the subcommands `add`, `list` (alias `ls`), `remove` (alias `rm`), `clear`, and `sync` to manage the chain. Changes persist under the top-level `fallback_providers:` list in `config.yaml`.
+
+Non-interactive paths, for a machine with no terminal:
+
+```bash
+hermes fallback add --provider openrouter --model anthropic/claude-sonnet-4.6
+hermes fallback sync [--policy PATH] [--dry-run]
+```
+
+`sync` materialises a priority order that already lives in a model policy JSON
+(`~/.config/hermes-audit/model-policy.json` by default; `--policy` points elsewhere). It reads the
+policy's `default` list first, then its `fallback` list, skips the entry the live `model` already
+is, and writes the rest to `fallback_providers` in that order. A model the policy maps no provider
+to stops the sync with an error naming the model rather than writing a shorter chain; a second run
+over an unchanged policy writes nothing. `--dry-run` prints the chain it would write and touches
+nothing.
+
+`hermes fallback list` tags every entry with where it came from: `policy` (the current policy file
+still yields that entry) or `manual` (added by hand, or dropped from the policy since the last
+sync).
 
 If you'd rather edit the YAML directly, add a top-level `fallback_providers` list to `~/.hermes/config.yaml`:
 
