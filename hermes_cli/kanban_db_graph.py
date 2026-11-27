@@ -181,7 +181,7 @@ def _insert_decomposed_child(
     ``<repo>/.worktrees/<child-id>`` per child from the board anchor.
     """
     from hermes_cli.kanban_db import (
-        _new_task_id, _canonical_assignee, _append_event,
+        _canonical_assignee, _append_event, _free_task_id,
     )
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
@@ -194,7 +194,10 @@ def _insert_decomposed_child(
         child_ws_path = root_row["workspace_path"]
     else:
         child_ws_path = None
-    new_id = _new_task_id()
+    # Ids are minute-granular, so a fan-out that lands in the root's own minute
+    # (the normal case) must take the first free minute rather than the current
+    # one — inside this txn, exactly as ``create_task`` does.
+    new_id = _free_task_id(conn, now)
     body = child.get("body")
     conn.execute(
         "INSERT INTO tasks "
