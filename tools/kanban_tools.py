@@ -853,19 +853,10 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
-        landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
-        if kind == "dependency" and landed_kind != kind:
-            # block_task re-kinds a dependency wait that no open parent can satisfy.
-            extra["requested_kind"] = kind
-            extra["note"] = (
-                "kind='dependency' only waits on an incomplete parent; no parent is open, "
-                "so this was recorded as needs_input (sticky until a human unblocks) "
-                "instead of parking in todo where the dispatcher would respawn it."
-            )
-        return _ok_landed(kb, conn, tid, "blocked", **extra)
+        ok, why = kb.block_task(conn, tid, reason=reason, kind=kind,
+                                expected_run_id=_worker_run_id(tid), with_reason=True)
+        _check(ok, why or f"could not block {tid} (unknown id or not in running/ready)")
+        return _ok_landed(kb, conn, tid, "blocked", block_kind=kb.get_task(conn, tid).block_kind)
 
 
 @_kanban_handler("kanban_schedule")

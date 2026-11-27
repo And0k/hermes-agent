@@ -208,7 +208,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
-    "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
+    "schedule", "unblock", "release", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
     "gc",
@@ -979,21 +979,44 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     return run
 
 
+def _status_refusal(conn, verb: str, tid: str, why: str) -> str:
+    """A refused status move: the card's status, why this verb does not apply, and
+    the verb that does (`kanban_db.exit_hint`) — a refusal that stops at "not
+    blocked/scheduled?" leaves the operator to guess the exit that works."""
+    landed = kb.get_task(conn, tid)
+    if landed is None:
+        return f"cannot {verb} {tid}: unknown task id"
+    hint = kb.exit_hint(landed.status, tid)
+    return f"cannot {verb} {tid}: task is {landed.status!r}, and {why}" + (f" — {hint}" if hint else "")
+
+
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
+    refusals: dict[str, str] = {}
     with kbc.connect_closing() as conn:
+        def op(tid):
+            ok, why = kb.block_task(
+                conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid),
+                with_reason=True)
+            if not ok:
+                refusals[tid] = why
+                return False
+            # Comment only on the transition that happened: a refused block must
+            # not leave a "BLOCKED:" note claiming a card was parked.
+            if reason:
+                kb.add_comment(conn, tid, author, f"BLOCKED: {reason}")
+            return True
+
         def ok_msg(tid):
             # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
             landed = kb.get_task(conn, tid)
             where = landed.status if landed else "blocked"
             if where == "todo":
                 return f"{tid} → todo (dependency wait){suffix}"
-            if kind == "dependency" and where == "blocked":
-                return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
             if where == "triage":
                 # Only a typed owner-input block carries a question for a human.
                 verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
@@ -1001,9 +1024,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+        return _bulk_apply(ids, op, ok_msg,
+                           lambda tid: refusals.get(tid) or _status_refusal(
+                               conn, "block", tid, "block applies to running or ready cards"))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1029,7 +1052,34 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+                           lambda tid: _status_refusal(
+                               conn, "unblock", tid, "unblock applies to blocked or scheduled cards"))
+
+
+def _cmd_release(args: argparse.Namespace) -> int:
+    """``triage`` -> ready/todo with the title and body untouched: the operator's
+    override of the loop breaker's verdict, recorded as a ``triage_released`` event."""
+    ids, rc = _require_ids(args)
+    if rc:
+        return rc
+    reason = _stripped_or_none(getattr(args, "reason", None))
+    author = _profile_author() if reason else None
+    suffix = f": {reason}" if reason else ""
+    with kbc.connect_closing() as conn:
+        def op(tid):
+            if not kb.release_triage_task(conn, tid, actor=_profile_author(), reason=reason):
+                return False
+            if reason:
+                kb.add_comment(conn, tid, author, f"RELEASED: {reason}")
+            return True
+
+        def ok_msg(tid):
+            landed = kb.get_task(conn, tid)
+            return f"Released {tid} → {landed.status if landed else 'ready'}{suffix}"
+
+        return _bulk_apply(ids, op, ok_msg,
+                           lambda tid: _status_refusal(conn, "release", tid,
+                                                       "release only applies to 'triage'"))
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1085,7 +1135,8 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
             return True
 
         return _bulk_apply(ids, op, lambda tid: f"Reopened {tid}{suffix}",
-                           lambda tid: f"cannot reopen {tid} (not in review?)")
+                           lambda tid: _status_refusal(
+                               conn, "reopen", tid, "reopen only applies to cards in review"))
 
 
 def _cmd_promote(args: argparse.Namespace) -> int:
@@ -1348,7 +1399,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
-    "schedule": _cmd_schedule, "unblock": _cmd_unblock,
+    "schedule": _cmd_schedule, "unblock": _cmd_unblock, "release": _cmd_release,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
@@ -1376,6 +1427,7 @@ Common subcommands:
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
   `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
+  `release <id> <why>`  Triage -> ready/todo, title and body untouched (overrides the loop breaker)
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts

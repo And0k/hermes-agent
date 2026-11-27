@@ -8,6 +8,9 @@ Mirrors ``hermes_cli/goals.py``: same aux-client pattern, same "empty config
 => skip, don't crash" tolerance. One shot, no retry loop. JSON mode is not
 requested (works on providers without it); the parse is lenient and falls
 back to "whole reply is the body" so a malformed reply never strands a task.
+A trailing ``start-dir:``/``provider:``/``model:``/``autonomy:`` declaration is
+split off before the call and re-appended verbatim: the model rewrites prose,
+never the block the admission gate parses.
 """
 
 from __future__ import annotations
@@ -109,6 +112,63 @@ def _nonblank(v) -> Optional[str]:
     return v if isinstance(v, str) and v.strip() else None
 
 
+# The audit admission gate reads a trailing declaration out of the card body: a
+# run of `key: value` lines carrying start-dir, provider and model (autonomy and
+# weight optional). The specifier must never hand that block to the aux model —
+# the measured failure got it back as prose ("Run config: start-dir `…`"), which
+# the gate does not parse, so the card lost the directives it was admitted on.
+_DIRECTIVE_KEYS = frozenset({"start-dir", "provider", "model", "autonomy", "weight"})
+_REQUIRED_DIRECTIVES = frozenset({"start-dir", "provider", "model"})
+
+
+def _directive_key(line: str) -> Optional[str]:
+    if ":" not in line:
+        return None
+    key = line.split(":", 1)[0].strip().lower()
+    return key if key in _DIRECTIVE_KEYS else None
+
+
+def _directive_runs(lines: list[str]) -> list[tuple[int, int]]:
+    """``(first, last)`` index of every run of consecutive directive lines."""
+    runs: list[tuple[int, int]] = []
+    first: Optional[int] = None
+    last = 0
+    for index, line in enumerate(lines):
+        if _directive_key(line):
+            if first is None:
+                first = index
+            last = index
+        elif line.strip() and first is not None:
+            runs.append((first, last))
+            first = None
+    if first is not None:
+        runs.append((first, last))
+    return runs
+
+
+def split_directives(body: str) -> tuple[str, str]:
+    """``(prose, declaration)``: the body minus its directive block, and that block verbatim.
+
+    A declaration is a run of directive lines carrying start-dir, provider and
+    model, and the last complete run wins wherever it sits — text appended below
+    it (a resume note, a correction) does not undeclare the card. A lone
+    ``provider:`` mentioned in prose belongs to no complete run and stays prose.
+    """
+    lines = (body or "").splitlines(keepends=True)
+    block: Optional[tuple[int, int]] = None
+    for first, last in _directive_runs(lines):
+        keys = {_directive_key(line) for line in lines[first:last + 1]}
+        if _REQUIRED_DIRECTIVES <= keys:
+            block = (first, last)
+    if block is None:
+        return (body or ""), ""
+    first, last = block
+    # Both halves are joined from the original lines, so the declaration keeps
+    # its own bytes — including the final newline the body ended with.
+    prose = "".join(lines[:first] + lines[last + 1:]).rstrip()
+    return prose, "".join(lines[first:last + 1])
+
+
 def _title_body(parsed: dict) -> tuple[Optional[str], Optional[str]]:
     """``(title, body)`` from an LLM reply: title stripped, body verbatim,
     either None when missing/blank."""
@@ -200,9 +260,12 @@ def specify_task(
     if task is None:
         return SpecifyOutcome(task_id, False, reason)
 
+    prose, declaration = split_directives(task.body or "")
+    prompt_fields = _task_prompt_fields(task)
+    prompt_fields["body"] = _truncate(prose or "(no body)", 4000)
     raw, reason = _call_aux(
         "specify", task_id, aux_task="triage_specifier", system=_SYSTEM_PROMPT,
-        user=_USER_TEMPLATE.format(**_task_prompt_fields(task)),
+        user=_USER_TEMPLATE.format(**prompt_fields),
         max_tokens=HERMES_KANBAN_SPECIFY_MAX_TOKENS, timeout=timeout or 120,
     )
     if raw is None:
@@ -219,6 +282,10 @@ def specify_task(
         new_title, new_body = _title_body(parsed)
         if new_body is None and new_title is None:
             return SpecifyOutcome(task_id, False, "LLM response missing title and body")
+    if new_body is not None and declaration:
+        # The declaration is carried through byte for byte, whatever the model
+        # wrote above it; a body that had none is rewritten as it always was.
+        new_body = f"{new_body.rstrip()}\n\n{declaration}"
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(

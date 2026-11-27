@@ -332,6 +332,11 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("release", [
+        _TASK_IDS,
+        _reason("Why the triage verdict is being overridden — recorded as a comment and on the "
+                "triage_released event. Quote multi-word reasons."),
+    ], help="Release triage tasks back to ready (or todo behind an open parent), title and body untouched"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),

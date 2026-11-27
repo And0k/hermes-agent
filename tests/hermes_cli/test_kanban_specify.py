@@ -97,6 +97,55 @@ def test_specify_task_happy_path(kanban_home):
 
 
 
+def test_specify_keeps_the_trailing_directive_block_verbatim(
+    kanban_home: Path,
+) -> None:
+    """The aux model rewrites the prose; the declaration it never sees survives.
+
+    The measured failure turned ``start-dir:``/``provider:``/``model:``/
+    ``autonomy:`` into a sentence ("Run config: start-dir `…`"), which the
+    admission gate does not read.
+    """
+    block = (
+        "start-dir: /home/andrey/Work/hermes/hermes-agent\n"
+        "provider: hermes_acp\n"
+        "model: opencode-go:deepseek-v4.1-flash\n"
+        "autonomy: review\n"
+    )
+    body = "acceptance: pull the network and check every reaction\n\n" + block
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rough", body=body, triage=True)
+
+    content = jsonlib.dumps({"title": "Refined rough", "body": "**Goal**\nA concrete goal.\n"})
+    p, call = _patch_aux_client(content)
+    with p:
+        outcome = spec.specify_task(tid, author="ace")
+    assert outcome.ok is True
+
+    prompt = call.call_args.kwargs["messages"][1]["content"]
+    assert "start-dir:" not in prompt  # the model cannot mangle what it never sees
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task.status == "ready"  # left triage; parent-free, so the dispatcher would pick it up
+    assert task.body == "**Goal**\nA concrete goal.\n\n" + block
+    assert task.body.endswith(block)
+    assert task.title == "Refined rough"
+
+
+def test_specify_of_a_body_without_a_declaration_rewrites_it_as_before(
+    kanban_home: Path,
+) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rough", body="one thought", triage=True)
+    content = jsonlib.dumps({"title": "Refined rough", "body": "**Goal**\nA goal."})
+    p, _ = _patch_aux_client(content)
+    with p:
+        assert spec.specify_task(tid, author="ace").ok is True
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).body == "**Goal**\nA goal."
+
+
 # ---------------------------------------------------------------------------
 # CLI wiring — argparse + _cmd_specify
 # ---------------------------------------------------------------------------

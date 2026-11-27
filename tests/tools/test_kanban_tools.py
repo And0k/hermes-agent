@@ -580,15 +580,16 @@ def test_schedule_exposed_to_codex_runtime_workers():
     assert "kanban_schedule" in EXPOSED_TOOLS
 
 
-def test_block_dependency_without_open_parent_is_rekinded(worker_env):
-    """kind=dependency with no incomplete parent must not park in todo; the
-    tool reports the landed kind and tells the worker why."""
+def test_block_dependency_without_open_parent_names_the_parking_verb(worker_env):
+    """kind=dependency with no incomplete parent must not park the card at all:
+    the wait could never be satisfied, and a silent re-kind to needs_input
+    charged the block to needs_input's loop counter. The tool refuses and names
+    the call that works (a worker's own running card cannot take a link)."""
     from tools import kanban_tools as kt
 
     d = json.loads(kt._handle_block({"reason": "upstream input is missing", "kind": "dependency"}))
-    assert (d["ok"], d["status"], d["block_kind"]) == (True, "blocked", "needs_input")
-    assert d["requested_kind"] == "dependency"
-    assert "no parent is open" in d["note"]
+    assert "--kind needs_input" in d["error"]
+    assert "hermes kanban link" in d["error"]
 
 
 def test_heartbeat_extends_claim_expires(worker_env):

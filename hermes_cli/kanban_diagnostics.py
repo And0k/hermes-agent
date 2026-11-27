@@ -326,14 +326,18 @@ def _rule_triage_aux_unavailable(task, events, runs, now, cfg) -> list[Diagnosti
     if not auto_decompose:
         cmd = f"hermes kanban specify {task_id}"
         actions.append(_cli_hint(f"Specify manually: {cmd}", cmd))
+    # Neither exit needs a model: an operator can move the card without one.
+    release = f'hermes kanban release {task_id} "<why the triage verdict was wrong>"'
+    actions.append(_cli_hint(f"Or release it without a model: {release}", release))
 
     return [Diagnostic(
         kind="triage_aux_unavailable", severity="warning",
         title=f"Triage {primary_desc} has no usable model",
         detail=f"This task is still in triage and no working auxiliary model is visible to the "
                f"dispatcher. {detail_path} The default slot uses `provider: auto` which falls back to "
-               f"the main model, but no main model is configured either. Configure the slot directly "
-               f"or set a main model so the auto fallback can take over.",
+               f"the main model, but no main model is configured either. Configure the slot directly, "
+               f"set a main model so the auto fallback can take over, or "
+               f"`hermes kanban release {task_id}` to move the card back into the pool as it stands.",
         actions=actions,
         first_seen_at=now, last_seen_at=now, count=1,
         data={"task_id": task_id, "auto_decompose": auto_decompose,

@@ -7,8 +7,10 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 
 * ``dependency`` blocks route to ``todo`` (parent-gated, auto-resumed) and
   never enter the human ``blocked`` bucket a cron would keep unblocking —
-  unless no parent is open, in which case the wait can never be satisfied
-  and the block is recorded as ``needs_input`` (sticky, loop-counted).
+  unless no parent is open, in which case the wait can never be satisfied and
+  the block is *refused*: the message names the verb that can park it
+  (``--kind needs_input``) and, for a card that can still take a link, the
+  ``hermes kanban link`` to add first.
 * ``needs_input`` / ``capability`` / un-typed blocks land in ``blocked``;
   each same-cause re-block after an unblock increments ``block_recurrences``,
   and at ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
@@ -113,14 +115,18 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
         assert kb.get_task(conn, child).status == "ready"
 
 
-def test_dependency_block_with_terminal_parents_parks_then_escalates(
+def test_dependency_block_with_terminal_parents_is_refused_with_the_real_verb(
     kanban_home: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A ``dependency`` block whose parents are all terminal can never be
-    satisfied by ``recompute_ready``: it must park in ``blocked`` as
-    ``needs_input`` (no ``dependency_wait``, no re-promotion), say so on the
-    CLI, and count toward the loop breaker so a re-block after an unblock
-    reaches ``triage``."""
+    """A ``dependency`` block no open parent can satisfy is refused, not re-kinded.
+
+    The measured failure: the worker's link was refused ("child is already
+    running"), it blocked as ``dependency`` anyway, the board re-kinded that to
+    ``needs_input`` and charged it to *needs_input*'s recurrence count, and the
+    loop breaker parked the card in ``triage`` — a status whose only exit
+    rewrote the card's text. A block that cannot be honored names the verb that
+    works from this status instead, and leaves the card where it was.
+    """
     with kbc.connect_closing() as conn:
         parent = kb.create_task(conn, title="already-done-parent", assignee="worker")
         with kb.write_txn(conn):
@@ -130,24 +136,33 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
 
         # `hermes kanban block <child> --kind dependency waiting on upstream`
         args = argparse.Namespace(task_id=child, ids=None, reason=["waiting", "on", "upstream"], kind="dependency")
-        assert kanban_cli._cmd_block(args) == 0
-        assert "needs_input" in capsys.readouterr().out
-        parked = kb.get_task(conn, child)
-        assert (parked.status, parked.block_kind, parked.block_recurrences) == ("blocked", "needs_input", 1)
+        assert kanban_cli._cmd_block(args) == 1
+        err = capsys.readouterr().err
+        assert "needs_input" in err and f"hermes kanban block {child}" in err
+        assert kb.get_task(conn, child).status == "running"
         events = kb.list_events(conn, child)
-        assert not [e for e in events if e.kind == "dependency_wait"]
-        blocked = [e for e in events if e.kind == "blocked"][-1].payload
-        assert (blocked["requested_kind"], blocked["rekind_reason"]) == ("dependency", "no_open_parent")
-        assert kb.recompute_ready(conn) == 0
+        assert not [e for e in events if e.kind in ("blocked", "dependency_wait", "block_loop_detected")]
+        assert (kb.get_task(conn, child).block_kind, kb.get_task(conn, child).block_recurrences) == (None, 0)
+
+        # The card is still runnable: the worker parks it as the cause it is.
+        assert kb.block_task(conn, child, reason="which upstream?", kind="needs_input")
         assert kb.get_task(conn, child).status == "blocked"
 
-        # A cron/human unblocks; the worker re-declares the same impossible wait.
-        assert kb.unblock_task(conn, child)
-        assert kb.claim_task(conn, child, claimer="worker") is not None
-        assert kb.block_task(conn, child, reason="still waiting", kind="dependency")
-        assert kb.get_task(conn, child).status == "triage"
-        loop = [e for e in kb.list_events(conn, child) if e.kind == "block_loop_detected"][-1].payload
-        assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+
+def test_unhonored_dependency_block_cannot_trip_the_loop_breaker(kanban_home: Path) -> None:
+    """The measured card: one genuine ``needs_input`` block, then a ``dependency``
+    block with no open parent. The second must not count as a second
+    ``needs_input`` recurrence and park the card in ``triage``."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="need a decision", kind="needs_input")
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+
+        assert kb.block_task(conn, tid, reason="waiting on upstream", kind="dependency") is False
+        parked = kb.get_task(conn, tid)
+        assert parked.status == "running"
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
 
 
 def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
