@@ -1090,11 +1090,33 @@ def workspace_unavailable_result(policy) -> dict:
                          "workspace_unavailable", False)
 
 
+def refusal_copy(cause: str) -> str:
+    """The one sentence a turn refused before it ran shows, with its own cause under it.
+
+    A refusal at scope entry is the local runtime failing to prepare the turn — an editor MCP
+    server that never answered its handshake, a session another execution borrows, unreadable
+    storage — so the sentence is the generic apology and the cause rides a ``Details:`` line in the
+    shape ``launch_credentials_copy`` already uses. The reason and the cause also land in the
+    result (``failure_reason`` / ``error``), because an editor's failure card shows neither and the
+    thread is all a later reader has.
+    """
+    from agent.i18n import t
+    return f"{t('gateway.errors.generic_failed')}\n\nDetails: {cause}"
+
+
 def refused_turn_result(policy, exc) -> dict | None:
-    """A failed, never-run turn for an owner refusal at scope entry that an unchanged resend repeats
-    (gone working folder, changed launch key); None for any other refusal."""
+    """A failed, never-run turn for an owner refusal at scope entry; None when the refusal names no
+    reason at all.
+
+    The first two are refusals an unchanged resend repeats, so they carry their own copy and the
+    way out (a gone working folder, a changed launch key). Every other named refusal is the local
+    runtime's own failure getting the turn ready, and it is stamped with that name: re-raising it
+    left the result with no ``failure_reason``, so ``agent.error_surface`` fell back to
+    ``layer: provider, code: unknown`` and the failure read as the model's refusal. ``default/t_11281020``
+    lost both of its turns that way to an editor-MCP connect that the run's own budget cut.
+    """
     from agent.error_surface import build_error_surface_from_result
-    from agent.turn_failure_copy import launch_credentials_copy, stamp_failure
+    from agent.turn_failure_copy import exception_cause, launch_credentials_copy, stamp_failure
     if exc.reason == 'workspace_unavailable':
         result = workspace_unavailable_result(policy)
     elif exc.reason == 'launch_credentials_unavailable':
@@ -1102,6 +1124,12 @@ def refused_turn_result(policy, exc) -> dict | None:
         result = stamp_failure({"final_response": text, "messages": [], "api_calls": 0, "tools": [],
                                 "failed": True, "completed": False, "error": text},
                                "launch_credentials_unavailable", False)
+    elif exc.reason:
+        cause = exception_cause(exc)[:500]
+        result = stamp_failure({"final_response": refusal_copy(cause), "messages": [],
+                                "api_calls": 0, "tools": [],
+                                "failed": True, "completed": False, "error": cause},
+                               exc.reason, True)
     else:
         return None
     # The descriptor makes settlement commit the explanation and its card as the transcript's

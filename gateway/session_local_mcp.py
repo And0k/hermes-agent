@@ -30,6 +30,15 @@ PRIVATE_KEY = ('editor_mcp',)
 _HELD_LOCK = threading.Lock()
 _RELIST_TIMEOUT = 5  # seconds an admission start waits on a held server's tools/list
 _RETRY_WAIT_SEC = 0.5  # seconds between the first discovery pass and its one retry
+# The budget an editor MCP server has to answer its handshake. The server of a T3 session is
+# ``t3 acp-mcp-bridge``, a 173 MB binary whose own boot — before it reads its first line, let alone
+# reaches the T3 service — measured 12.3 s, 13.6 s, 7.3 s and 5.1 s across four runs on 2026-11-29
+# (load 6.2-7.4). At this file's first 5 s the budget expired before the child could speak, so every
+# attempt was cancelled, ``_borrowed`` raised ``acp_mcp_discovery_failed`` and the turn died before
+# the model was called: two cards lost an attempt and one of them a triage turn (``default/t_11262133``).
+# 30 s covers the measured boot plus the handshake through the T3 service, and a server that is
+# genuinely dead costs that once per pass instead of losing the turn.
+EDITOR_MCP_CONNECT_TIMEOUT = 30
 
 
 def _json(value):
@@ -138,8 +147,10 @@ def _configs(servers, names, cwd):
             config = {'url': spec['url'], 'headers': {e['name']: e['value'] for e in spec.get('headers', [])}}
             if spec['type'] == 'sse':
                 config['transport'] = 'sse'
-        # One bounded eager discovery; no lazy or late schema refresh.
-        config.update(connect_timeout=5, tool_timeout=30, lazy=False)
+        # One bounded eager discovery; no lazy or late schema refresh. The connect budget is the
+        # editor server's own (``EDITOR_MCP_CONNECT_TIMEOUT``): a bridge that cannot boot inside it
+        # would otherwise abort a turn that never needed the editor's tools.
+        config.update(connect_timeout=EDITOR_MCP_CONNECT_TIMEOUT, tool_timeout=30, lazy=False)
         configs[name] = config
     return configs
 
