@@ -39,6 +39,12 @@ _REASON_TO_LAYER = {
     "loop_error": LAYER_GATEWAY, "interpreter_shutdown": LAYER_GATEWAY, "session_busy": LAYER_GATEWAY,
     "gateway_connection": LAYER_GATEWAY, "host_error": LAYER_GATEWAY, "workspace_unavailable": LAYER_GATEWAY,
     "launch_credentials_unavailable": LAYER_GATEWAY,
+    # A refusal the session runtime raised while preparing the turn (``RuntimeStoreError``): the
+    # editor MCP server never answered its handshake, storage could not be read. These are our own
+    # preparation, never the model's verdict — left unlisted they took the provider fallback below
+    # and read to every client, and to the audit that watches a thread, as a provider refusal
+    # (``default/t_11281020`` lost both its turns to that on 2026-11-29).
+    "acp_mcp_discovery_failed": LAYER_GATEWAY, "storage_unavailable": LAYER_GATEWAY,
     "local_runtime_unavailable": LAYER_ENDPOINT,  # the managed local model server is down
     "truncated": LAYER_PROVIDER, "empty_response": LAYER_PROVIDER, "invalid_response": LAYER_PROVIDER,
     "context_overflow": LAYER_PROVIDER,  # a bigger-window model IS the fix, so Switch provider applies

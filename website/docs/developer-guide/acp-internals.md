@@ -49,7 +49,14 @@ its `field`/`detail` — so a refused editor server reads as
 `RuntimeStoreError: acp_mcp_discovery_failed (editor.mcp_servers: …)` rather
 than a log hunt), and only a turn with neither gets
 `gateway_reply.FAILED_TURN_FALLBACK_COPY` in both places rather than a silent
-failure. That message also carries the turn's structured verdict
+failure. A turn the session runtime refused before the agent existed — the
+editor MCP server that never answered its handshake
+(`acp_mcp_discovery_failed`), unreadable storage, a session another execution
+borrows — is settled under its own name: `refused_turn_result` in
+`gateway/session_policy.py` stamps the refusal's reason, so the details block
+reads `"layer": "gateway"` with that code and the copy carries the cause,
+instead of the `provider`/`unknown` fallback a re-raised refusal used to reach.
+That message also carries the turn's structured verdict
 (`failure_reason`, `error_surface`, `admission_id`) as a `<details>` block built
 by `gateway_reply.failure_details_block`: an editor's failure card keeps only its
 own class/message/code, so the machine-readable cause is rendered into the reply
