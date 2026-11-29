@@ -1,7 +1,8 @@
 """hermes fallback — manage the fallback provider chain (tried in order when the primary fails).
 
 Subcommands: ``list`` (default), ``add`` (the `hermes model` picker, or ``--provider/--model``),
-``sync`` (materialise a model policy), ``remove``, ``clear``.
+``sync`` (materialise a model policy), ``remove``, ``clear``, ``check``
+(readiness, in :mod:`hermes_cli.fallback_check`).
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from hermes_cli.fallback_check import cmd_fallback_check
 from hermes_cli.fallback_config import get_fallback_chain
 
 # Normalized fallback chain (merges legacy ``fallback_model``); always a fresh copy.
@@ -345,7 +347,7 @@ def cmd_fallback(args) -> None:
     handler = _SUBCOMMANDS.get(sub)
     if handler is None:
         print(f"Unknown fallback subcommand: {sub}")
-        print("Use one of: list, add, sync, remove, clear")
+        print("Use one of: list, add, sync, remove, clear, check")
         raise SystemExit(2)
     handler(args)
 
@@ -354,4 +356,5 @@ _SUBCOMMANDS = {
     **dict.fromkeys((None, "", "list", "ls"), cmd_fallback_list), "add": cmd_fallback_add,
     "sync": cmd_fallback_sync,
     **dict.fromkeys(("remove", "rm"), cmd_fallback_remove), "clear": cmd_fallback_clear,
+    "check": cmd_fallback_check,
 }

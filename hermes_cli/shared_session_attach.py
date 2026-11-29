@@ -2,9 +2,22 @@
 
 The owner's handshake supplies the existing authenticated WebSocket URL. A
 registry entry is discovery information, not authority to mint a credential.
+The handshake lets the requester prove it read the registry without the lease
+id travelling in the request: the client sends ``nonce`` plus
+``client_proof = hex(HMAC_SHA256(lease_id, "hermes-session-attach-request:<session_id>:<nonce>"))``,
+and the reply must echo the request fields and return
+``attach_proof = hex(HMAC_SHA256(lease_id, "hermes-session-attach:<session_id>:<nonce>:<profile_home>:<websocket_url>"))``,
+covering the returned socket so a relay holding a genuine proof cannot swap in its own.
+The client checks the reply proof against its own registry copy, which refuses
+a listener that only echoes request parameters. That check proves the listener
+could read the registry, not that it is the live owner, so the registry itself
+is never readable by other users. ``client_proof`` states the request-side half of the
+contract; no shipped runtime verifies it yet.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 import secrets
@@ -15,7 +28,6 @@ import httpx
 
 from hermes_constants import get_hermes_home
 from hermes_cli.active_sessions import active_session_registry_snapshot, session_owner_details
-from hermes_cli.session_attach_runtime import proof_matches
 
 
 def _local_origin(url: str, scheme: str) -> tuple[str, int]:
@@ -56,11 +68,16 @@ def discover_attach_url(session_id: str, *, registry_home: str | Path | None = N
     parts = urlsplit(endpoint)
     if parts.path not in ("", "/") or parts.query:
         raise ValueError("Shared runtime endpoint must be an origin without a path or query.")
-    # A fresh nonce per attempt: the owner signs it with the lease it holds, so a listener that
-    # only echoes the query it was sent cannot answer for a lease it does not own (#120604).
-    nonce = secrets.token_hex(16)
-    query = urlencode({"session_id": session_id, "lease_id": owner["lease_id"],
-                       "profile_home": str(home), "nonce": nonce})
+    nonce = secrets.token_urlsafe(24)
+    # Proof the requester read the registry, without disclosing the lease id it keys on; the
+    # responder checks this instead of a lease_id parameter so the secret is never transmitted.
+    client_proof = hmac.new(
+        str(owner["lease_id"]).encode("utf-8"),
+        f"hermes-session-attach-request:{session_id}:{nonce}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    query = urlencode({"session_id": session_id, "nonce": nonce,
+                       "profile_home": str(home), "client_proof": client_proof})
     try:
         # Ignore proxy env and redirects: local discovery must stay on the
         # advertised endpoint, including on machines with corporate proxies.
@@ -79,19 +96,26 @@ def discover_attach_url(session_id: str, *, registry_home: str | Path | None = N
                          "this terminal to it just failed. Use the chat where it is open, or "
                          "close it there and run hermes --resume " + session_id + " here.\n"
                          + session_owner_details(session_id, owner)) from exc
-    if not isinstance(reply, dict) or any(reply.get(key) != value for key, value in {
-        "session_id": session_id, "lease_id": owner["lease_id"], "profile_home": str(home),
-    }.items()):
+    # Echoed fields only prove the listener heard the request; the proof is what ties the
+    # reply to the registry's lease id, which a rogue listener cannot learn from the request.
+    # It can learn it from the registry file itself, which is why other users cannot read
+    # the registry (see _write_entries).
+    websocket_url = reply.get("websocket_url") if isinstance(reply, dict) else None
+    if not isinstance(websocket_url, str):
         raise ValueError("Shared runtime handshake identity does not match the requested owner.")
-    # Proof of ownership, not a mirror: the reply must sign THIS attempt's nonce with the lease.
-    if reply.get("nonce") != nonce or not proof_matches(
-            str(owner["lease_id"]), session_id, nonce, reply.get("attach_proof") or ""):
-        raise ValueError("This chat is open in another Hermes window/terminal, and the owner's "
-                         "attach reply could not be verified. Use the chat where it is open, or "
-                         "close it there and run hermes --resume " + session_id + " here.\n"
-                         + session_owner_details(session_id, owner))
-    websocket_url = reply.get("websocket_url")
-    if (not isinstance(websocket_url, str) or _local_origin(websocket_url, "ws") != origin
+    expected_proof = hmac.new(
+        str(owner["lease_id"]).encode("utf-8"),
+        f"hermes-session-attach:{session_id}:{nonce}:{home}:{websocket_url}".encode("utf-8", "replace"),
+        hashlib.sha256,
+    ).hexdigest()
+    if (any(reply.get(key) != value for key, value in {
+                "session_id": session_id, "nonce": nonce, "profile_home": str(home),
+            }.items())
+            or not hmac.compare_digest(
+                str(reply.get("attach_proof") or "").encode("utf-8", "replace"),
+                expected_proof.encode("ascii"))):
+        raise ValueError("Shared runtime handshake identity does not match the requested owner.")
+    if (_local_origin(websocket_url, "ws") != origin
             or urlsplit(websocket_url).path != "/api/ws"):
         raise ValueError("Shared runtime handshake returned a different endpoint.")
     return websocket_url

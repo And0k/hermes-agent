@@ -78,6 +78,17 @@ _FILTER_ARGS = (
         help="List matching sessions without changing anything")))
 
 
+_ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and sessions with no messages"
+
+
+def _add_browse(sessions_subparsers) -> None:
+    browse = sessions_subparsers.add_parser(
+        "browse", help="Interactive session picker — browse, search, and resume sessions")
+    browse.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
+    browse.add_argument("--limit", type=int, default=500, help="Max sessions to load (default: 500)")
+    _flag(browse, "--all", help=_ALL_HELP)
+
+
 def _add_filter_args(p, default_older_help) -> None:
     """The time/source/content filter flags ``prune``, ``archive`` and ``export`` share."""
     p.add_argument("--older-than", metavar="AGE", help=default_older_help)
@@ -189,23 +200,6 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="Report the affected row count without writing")
     _flag(sessions_clean_markers, "--no-backup", default=False,
         help="Skip the timestamped state.db backup taken before writing (not recommended)")
-
-    sessions_collapse = sessions_subparsers.add_parser("collapse-duplicates",
-        help="Collapse rows an assistant turn was stored twice for (one per delivery, not per attempt)",
-        description="A retried stream could append a second row for a turn attempt the store "
-            "already held: same role, same content, same timestamp to the microsecond. Those "
-            "copies replay as history and cost context on every later turn. This collapses "
-            "byte-identical copies of one attempt and keeps the live row. Rows are grouped on "
-            "role, content, timestamp, tool name, tool-call id and tool calls, so two messages "
-            "that differ in any of those are never merged, and compaction-archived generations "
-            "are never touched. Dry run by default; pass --apply to delete.")
-    sessions_collapse.add_argument("--session", default=None, metavar="SESSION_ID",
-        help="Only repair this session (id or unique prefix)")
-    _flag(sessions_collapse, "--apply", default=False,
-        help="Delete the duplicate rows (default is a dry run that only reports them)")
-    _flag(sessions_collapse, "--no-backup", default=False,
-        help="Skip the timestamped state.db backup taken before --apply writes")
-    _flag(sessions_collapse, "--json", help="Machine-readable output")
 
     sessions_optimize_storage = sessions_subparsers.add_parser("optimize-storage",
         help="Migrate the search index to the compact v23 layout (reclaims disk on large DBs)",
@@ -353,11 +347,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_retitle.add_argument(
         "--limit", type=int, default=200, help="Maximum sessions to examine (default: 200)")
 
-    sessions_browse = sessions_subparsers.add_parser(
-        "browse", help="Interactive session picker — browse, search, and resume sessions")
-    sessions_browse.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
-    sessions_browse.add_argument(
-        "--limit", type=int, default=500, help="Max sessions to load (default: 500)")
+    _add_browse(sessions_subparsers)
 
     sessions_import = sessions_subparsers.add_parser(
         "import", help="Import a Claude Code or Codex CLI session into Hermes",

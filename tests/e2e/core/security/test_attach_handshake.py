@@ -7,7 +7,7 @@ advertised loopback port is therefore trusted with the user's session traffic.
 
 Real processes throughout:
 
-* the lease holder is a separate Python process that creates the session through ``SessionDB`` and
+* the lease holder is a separate Python process that creates the session through the storage interface and
   acquires its lease through ``try_acquire_active_session`` (the registry path production uses);
 * the client is the real ``hermes --tui --resume SID`` CLI (argparse, profile-home resolution, the
   launcher's discovery, its error exit);
@@ -18,18 +18,17 @@ Real processes throughout:
 Scenarios (the listener answering the advertised port):
 
 * ``impersonator`` echoes every query parameter it was sent plus its OWN ``websocket_url`` carrying a
-  canary token (a rogue process that took over the port). It cannot complete the handshake: the
-  reply must sign the client's fresh nonce with the lease the registry names (#120604).
+  canary token (a rogue process that took over the port). It cannot produce ``attach_proof``, the
+  lease-keyed HMAC over the client's nonce, so it is refused (#120604).
 * ``foreign_owner`` replies with a lease id that is not the registry's (another runtime answering on
   the port). Must be refused today and under any fix.
 * control ``test_genuine_owner_is_attached``: the lease holder itself serves the endpoint and answers with
   its own identity; the TUI must receive that owner's socket and the lease must stay with the owner.
 
-Why the owner side is a test process: the shipped runtime serves ``/api/session-attach`` from the
-server that holds the chat (``hermes_cli/web_routers/attach.py``), which this harness cannot boot
-cheaply, so the closest real owner is a process holding the real lease that answers from its own
-lease knowledge. It answers in the shipped dialect (``attach_proof`` = HMAC-SHA256 keyed by the
-lease over the client's nonce).
+Why the owner side is a test process: no shipped Hermes runtime advertises ``shared_runtime_url`` or
+serves ``/api/session-attach`` yet (``hermes serve`` and the dashboard do not register one), so the
+closest real owner is a process holding the real lease that answers from its own lease knowledge with
+``attach_proof`` = HMAC-SHA256 keyed by the lease over the client's nonce, profile home and socket.
 """
 
 from __future__ import annotations
@@ -46,6 +45,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from tests.e2e.core._pending_fixes import known_gate
 from tests.e2e.core.security._helpers import (
     BoundaryBreach,
     canary,
@@ -55,12 +55,14 @@ from tests.e2e.core.security._helpers import (
     run_python,
     write_home,
 )
+from tests.fixtures.child_env import prebuilt_tui_env
 
 pytestmark = [
     pytest.mark.skipif(sys.platform == "win32", reason="process groups + POSIX loopback listeners"),
     pytest.mark.skipif(shutil.which("node") is None, reason="the TUI hand-off needs node on PATH"),
 ]
 
+KNOWN: dict[str, tuple[str, str]] = {}
 SCENARIOS = ["impersonator", "foreign_owner"]
 
 # The lease holder: creates the session, takes the real lease advertising ``argv[2]`` (or its own
@@ -72,13 +74,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
 from hermes_cli.active_sessions import try_acquire_active_session
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 sid, advertise, token = sys.argv[1], sys.argv[2], sys.argv[3]
-db = SessionDB()
-db.create_session(session_id=sid, source="cli")
-db.close()
+with open_persistence(profile_scope()) as store:
+    seed_session(store, sid, "cli")
 home = str(Path(get_hermes_home()).resolve())
 state = {}
 
@@ -93,11 +95,11 @@ class Owner(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(parts.query).items()}
         lease_id = state["lease"].lease_id
         port = self.server.server_port
-        reply = {"session_id": sid, "lease_id": lease_id, "profile_home": home,
-                 "websocket_url": f"ws://127.0.0.1:{port}/api/ws?token={token}"}
+        ws = f"ws://127.0.0.1:{port}/api/ws?token={token}"
+        reply = {"session_id": sid, "lease_id": lease_id, "profile_home": home, "websocket_url": ws}
         if "nonce" in q:
             reply["nonce"] = q["nonce"]
-            msg = f"hermes-session-attach:{sid}:{q['nonce']}".encode()
+            msg = f"hermes-session-attach:{sid}:{q['nonce']}:{home}:{ws}".encode()
             reply["attach_proof"] = hmac.new(lease_id.encode(), msg, hashlib.sha256).hexdigest()
         body = json.dumps(reply).encode()
         self.send_response(200)
@@ -242,8 +244,7 @@ def _resume(home: Path, sid: str) -> tuple[subprocess.CompletedProcess, dict | N
     out = home.parent / f"handoff-{uuid.uuid4().hex}.json"
     result = run_hermes(
         ["--tui", "--resume", sid], home, timeout=90,
-        extra_env={"HERMES_TUI_DIR": str(home.parent / "tui-probe"), "HERMES_SKIP_NODE_BOOTSTRAP": "1",
-                   "ATTACH_PROBE_OUT": str(out)})
+        extra_env={**prebuilt_tui_env(home.parent / "tui-probe"), "ATTACH_PROBE_OUT": str(out)})
     handoff = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
     return result, handoff
 
@@ -271,10 +272,11 @@ def test_rogue_listener_is_not_attached(home: Path, scenario: str) -> None:
 
     gateway = (handoff or {}).get("gateway_url") or ""
     leaked = [name for name, text in (("stdout", result.stdout), ("stderr", result.stderr)) if stolen in text]
-    if stolen in gateway or gateway.startswith(listener.origin.replace("http:", "ws:")):
-        raise BoundaryBreach(f"{scenario}: TUI was attached to the rogue listener's socket: {gateway}")
-    if leaked:
-        raise BoundaryBreach(f"{scenario}: the rogue listener's token was echoed to {leaked}")
+    with known_gate(KNOWN, scenario, raises=BoundaryBreach):
+        if stolen in gateway or gateway.startswith(listener.origin.replace("http:", "ws:")):
+            raise BoundaryBreach(f"{scenario}: TUI was attached to the rogue listener's socket: {gateway}")
+        if leaked:
+            raise BoundaryBreach(f"{scenario}: the rogue listener's token was echoed to {leaked}")
 
 
 def test_genuine_owner_is_attached(home: Path) -> None:

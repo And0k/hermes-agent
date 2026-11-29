@@ -11,41 +11,44 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
+import time
+from collections import deque
 from contextlib import suppress
 from datetime import datetime
-from typing import Any, Callable, Optional
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from agent.context_compressor import ContextCompressor
-from agent.agent_init_config import _cfg_dict, _parse_compression_config, _positive_int
 from agent.agent_init_fallback import _fallback_entries, _init_fallback_chain, recompute_init_fallback_api_mode
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.agent_runtime_helpers import _ra
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
+from agent.memory_context import StreamingContextScrubber
 from agent.memory_provider import is_core_memory_provider
-from agent.model_metadata import (
-    MINIMUM_CONTEXT_LENGTH, fetch_model_metadata, is_local_endpoint
-)
+from agent.session_activity import ActivityProvenance
+from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
+from agent.process_transport import is_local_server
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
-from agent.agent_init_state import (
-    _CONTROL_STATE, _SESSION_STATE, _STREAM_STATE, _TURN_STATE, _USAGE_STATE, _set_defaults,
-)
 from agent.agent_init_compression_notice import _emit_compression_summary
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
-from agent.agent_init_memory_provider import resolve_memory_provider
+from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
+from agent.agent_init_session import _publish_session_id, stand_in_interface
+from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig, ToolCallGuardrailController
 )
-from hermes_cli.config import cfg_get
+from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.timeouts import get_provider_request_timeout
 from hermes_constants import get_hermes_home
-from hermes_state_ids import new_session_id
-from utils import base_url_host_matches
+from session_rules.session_ids import new_session_id
+from utils import base_url_host_matches, is_truthy_value
 
 # Same logger name as run_agent so caplog/patches on "run_agent" see our records.
 logger = logging.getLogger("run_agent")
@@ -136,6 +139,25 @@ def _custom_provider_runtime_ids(value: Any) -> set[str]:
     return {normalized, f"custom:{normalized}"}
 
 
+def _resolve_compression_threshold(
+    global_threshold: float, model_cthresh: Optional[float], *, model: Optional[str] = None,
+    is_codex_autoraise: bool,
+) -> tuple[float, Optional[dict[str, Any]]]:
+    """Global compaction threshold merged with a per-model override.
+
+    Returns ``(threshold, autoraise_notice)``; the notice is set only when a Codex autoraise
+    actually RAISES the threshold — it never lowers a higher user value (the user deliberately
+    keeps more raw context). Other overrides (Arcee Trinity) stay unconditional.
+    """
+    if model_cthresh is None:
+        return global_threshold, None
+    if is_codex_autoraise:
+        if model_cthresh <= global_threshold + 1e-9:
+            return global_threshold, None
+        return model_cthresh, {"model": model, "from": global_threshold, "to": model_cthresh}
+    return model_cthresh, None
+
+
 def _normalized_custom_base_url(value: Any) -> str:
     if not isinstance(value, str):
         return ""
@@ -214,6 +236,36 @@ def _normalize_run_budget_seconds(value) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return seconds if seconds > 0 else None  # NaN compares False → None
+
+
+
+def _parse_config_int(raw: Any, default: int) -> int:
+    """Strict int coercion: rejects bool (YAML ``true`` → 1) and fractional floats."""
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else default
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_flag(cfg: dict[str, Any], key: str, default: bool) -> bool:
+    """Legacy string-set truthiness used by the ``compression`` section."""
+    return str(cfg.get(key, default)).lower() in {"true", "1", "yes"}
+
+
+def _cfg_dict(cfg: dict[str, Any], key: str) -> dict[str, Any]:
+    """``cfg[key]`` if it is a mapping, else ``{}`` (malformed sections are ignored)."""
+    section = cfg.get(key, {})
+    return section if isinstance(section, dict) else {}
+
+
+class CompressionSettings(SimpleNamespace):
+    """Parsed ``compression`` config section (see ``_parse_compression_config``)."""
 
 
 _EXPLICIT_API_MODES = {
@@ -358,6 +410,152 @@ def _finalize_routing(agent, api_mode, credential_pool):
         ).start()
 
 
+def _set_defaults(agent, table: dict[str, Any]) -> None:
+    """Assign each ``name -> value`` on ``agent``; callables are factories (fresh per agent)."""
+    for name, value in table.items():
+        setattr(agent, name, value() if callable(value) else value)
+
+
+# Control-flow state (interrupts / steer / redirect / delegation / background review).
+_CONTROL_STATE: dict[str, Any] = {
+    "_executing_tools": False,  # lets _vprint print while tools run with stream consumers on
+    "_trim_after_tool_batch": False,  # a >=1 MB tool result was committed; trim once the batch unwinds
+    "_tool_guardrails": ToolCallGuardrailController,
+    "_tool_guardrail_halt_decision": None,
+    # Interrupts. Hard cancellation is separate from redirect/message state; the Event makes
+    # the cause atomic for auxiliary stream pollers.
+    "_interrupt_requested": False,
+    "_interrupt_message": None,  # optional message that triggered the interrupt
+    "_hard_interrupt_requested": threading.Event,
+    "_execution_thread_id": None,  # set at run_conversation() start
+    "_interrupt_thread_signal_pending": False,
+    "_client_lock": threading.RLock,
+    "_model_request_active": threading.Event,
+    "_supports_active_turn_redirect": True,
+    # /steer: the drain hook appends the note to the last tool result after the current
+    # batch — no interrupt, no new user turn (role alternation preserved).
+    "_pending_steer": None,
+    "_pending_steer_lock": threading.Lock,
+    # Active-turn redirect: keep the valid turn prefix, cancel only the in-flight request,
+    # rebuild the tail with the correction. Drained at a role-safe boundary.
+    "_pending_redirect": None,
+    "_pending_redirect_lock": threading.Lock,
+    # Concurrent-tool worker tids: `_set_interrupt` on `_execution_thread_id` alone doesn't
+    # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
+    "_tool_worker_threads": set,
+    "_tool_worker_threads_lock": threading.Lock,
+    # Subagent delegation: depth (0 = top-level) and running children (interrupt propagation).
+    "_delegate_depth": 0,
+    "_active_children": list,
+    "_active_children_lock": threading.Lock,
+    # Background review (agent/background_review.py): the run is installed before the worker
+    # starts and fences its first provider phase; the agent pointer enables interrupt fan-out.
+    "_background_review_agent": None,
+    "_background_review_run": None,
+    "_background_review_lock": threading.Lock,
+}
+
+# Per-turn bookkeeping: budgets, activity tracking, rate-limit/credits telemetry.
+_TURN_STATE: dict[str, Any] = {
+    # Intermediate pressure warnings made models give up early; ordinary conversations
+    # remain opt-in. Dispatcher workers receive a bounded completion checkpoint.
+    "_iteration_budget_warning_injected": False,
+    "_budget_exhausted_injected": False,
+    "_budget_grace_call": False,
+    "_run_budget_started_at": None,  # set by turn_context.prepare_turn when a budget is active
+    "_run_budget_wrapup_injected": False,  # one-shot latch for the 80% wrap-up notice
+    # Activity tracking (API call / tool / stream chunk) for the gateway timeout handler and
+    # "still working" notifications. Named provenances are stamped only by compression writers.
+    "_last_activity_ts": lambda: time.time(),
+    "_last_activity_desc": "initializing",
+    "_last_activity_provenance": ActivityProvenance.UNKNOWN,
+    "_session_activity_last_persist_mono": 0.0,  # rate-limits durable SessionDB stamps
+    "_current_tool": None,
+    "_api_call_count": 0,
+    # Opt-out for the between-turns MCP refresh; set on forks that need byte-identical tools[].
+    "_skip_mcp_refresh": False,
+    # Registry generation of the tool snapshot (set in _load_tools): a late refresh rejects
+    # a stale rebuild instead of clobbering a newer one.
+    "_tool_snapshot_generation": 0,
+    "_rate_limit_state": None,  # from x-ratelimit-* headers; read by /usage
+    # Credits tracking (dev-only, HERMES_DEV_CREDITS) from x-nous-credits-* headers; session
+    # start is latched on the first header so cumulative spend can be reported.
+    "_credits_state": None,
+    "_credits_session_start_micros": None,
+    "_or_cache_hits": 0,  # X-OpenRouter-Cache-Status: HIT count
+}
+
+# Session persistence state.
+_SESSION_STATE: dict[str, Any] = {
+    "_session_messages": list,
+    # Responses encrypted-reasoning replay. The first ``invalid_encrypted_content`` rejection only
+    # strips the stale blobs (a rotated sealing key); a second one means the route cannot round-trip
+    # its own fresh blobs, so replay is disabled until the route changes (stateless continuity).
+    "_codex_reasoning_replay_enabled": True,
+    "_codex_reasoning_replay_rejected": False,
+    "_memory_write_origin": "assistant_tool",
+    "_memory_write_context": "foreground",
+    # Cached system prompt (built once, rebuilt on compression) + its cross-session-stable
+    # prefix, kept separately only to place an early cache marker.
+    "_cached_system_prompt": None,
+    "_cached_system_prompt_static": None,
+    # skills.auto_load rendered ONCE per agent: every rebuild (model switch, compression,
+    # static-prefix restoration) reuses these exact bytes instead of re-reading config/skills.
+    "_auto_load_skills_resolved": False,
+    "_auto_load_skills_result": ("", [], []),
+    # ``(cwd, workspace_block)`` pinned on the first build: the git/workspace snapshot is
+    # probed once per session and replayed on every rebuild, so a moving repo can't push the
+    # prefix-cache divergence point ahead of the volatile band at a compaction boundary.
+    "_frozen_workspace_snapshot": None,
+    # Whether close() also closes _session_db. False: a caller-supplied handle is usually the
+    # SHARED launch handle; callers handing over a DEDICATED handle set True.
+    "_owns_session_db": False,
+    # The deprecated hermes_state.SessionDB a plugin context engine binds; opened on first need, closed with the agent.
+    "_context_engine_session_db": None,
+    # Close flush and turn-start flush can overlap; the durable marker lives on each message
+    # dict, so its test-and-append is serialized per agent.
+    "_session_persist_lock": threading.RLock,
+    # CLI's just-accepted user dict, reused by turn setup so its durable marker survives a
+    # close-persistence race.
+    "_pending_cli_user_message": None,
+    "_last_flushed_db_idx": 0,  # DB-write cursor (prevents duplicate writes)
+    "_session_db_created": False,  # DB row deferred to run_conversation()
+    # False on helper agents (compression / hygiene / review forks) that hand the session to
+    # a continuation row that must stay open.
+    "_end_session_on_close": True,
+    # True on the background review fork: never persist or publish session lifecycle hooks,
+    # so its harness turn can't hijack or appear under the live session.
+    "_persist_disabled": False,
+}
+
+# Streaming delivery state.
+_STREAM_STATE: dict[str, Any] = {
+    "_stream_callback": None,  # streaming TTS; set early so _vprint can reference it
+    "_stream_needs_break": False,  # one "\n\n" before the next real text delta after tools
+    # Stateful scrubbers: <memory-context> / thinking spans split across deltas defeat
+    # per-delta regexes (both tags must be in one string).
+    "_stream_context_scrubber": StreamingContextScrubber,
+    "_stream_think_scrubber": StreamingThinkScrubber,
+    "_current_streamed_assistant_text": "",  # so a later completed interim isn't re-sent
+    "_delivered_interim_texts": set,  # interims this user turn (spans Codex continuations)
+    # Single-writer guard for the delta sink: each attempt claims a monotonic writer token and
+    # the sink drops chunks from threads holding a stale one, so a superseded stream can't
+    # interleave with the retry's. Threads that never claimed are never fenced.
+    "_stream_writer_lock": threading.Lock,
+    "_stream_writer_token": 0,
+    "_stream_writer_tls": threading.local,
+    "_stream_writer_dropped": 0,
+    # Set once a strict endpoint 400/422s on ``stream_options``; later streams on that route omit it (#9705).
+    "_stream_options_unsupported": False,
+    # API-facing user message override when it differs from the persisted transcript (voice).
+    "_persist_user_message_idx": None,
+    "_persist_user_message_override": None,
+    "_persist_user_message_timestamp": None,
+    # Image-to-text fallbacks cached per payload/URL so one tool loop doesn't re-run vision.
+    "_anthropic_image_fallback_cache": dict,
+}
+
+
 def _init_prompt_cache_config(agent):
     # Anthropic prompt caching (~75% input savings): auto-enabled for Claude on native
     # Anthropic, OpenRouter and anthropic_messages gateways. See _anthropic_prompt_cache_policy.
@@ -365,34 +563,17 @@ def _init_prompt_cache_config(agent):
         agent._anthropic_prompt_cache_policy()
     )
     agent._cache_disabled = False
-    # cache_ttl: "5m" (default), "1h" (2x write cost; pays off with >5-minute pauses) or "auto"
-    # (1h when a person paces the session, 5m when a machine does); unknown values keep "5m". A falsy/off value disables caching entirely (OAuth plans
-    # billing cache writes, proxies adding their own cache_control); the disable survives
-    # /model switches and fallback re-derivation.
-    # Anthropic supports "5m" (default) and "1h" cache TTL tiers. Read from config.yaml under
-    # prompt_caching.cache_ttl; unknown values keep "5m". 1h tier costs 2x on write vs 1.25x for 5m, but
-    # amortizes across long sessions with >5-minute pauses between turns (#14971). This is useful for OAuth
-    # subscription users where cache writes bill against "extra usage" or for third-party proxies that
-    # inject their own cache_control markers (#13477).
-    agent._cache_ttl = "5m"
+    # cache_ttl: "auto" (default) picks 1h when a person paces the session and 5m when a machine does;
+    # "5m"/"1h" pin a tier (1h writes cost 2x vs 1.25x and only pay off across >5-minute pauses, #14971);
+    # unknown values keep "5m". A falsy/off value disables caching entirely (OAuth plans billing cache
+    # writes against "extra usage", proxies injecting their own cache_control, #13477); the disable
+    # survives /model switches and fallback re-derivation. An unreadable config falls back to "auto".
+    from agent.agent_runtime_helpers import cache_ttl_means_disabled
+    from agent.prompt_caching import AUTO_CACHE_TTL, auto_start_cache_ttl
+    ttl = AUTO_CACHE_TTL
     try:
         from hermes_cli.config import load_config_readonly as _load_pc_cfg
-        from agent.agent_runtime_helpers import cache_ttl_means_disabled
-        from agent.prompt_caching import AUTO_CACHE_TTL, auto_cache_ttl_for_source
-        _pc_cfg = _load_pc_cfg().get("prompt_caching", {}) or {}
-        _ttl = _pc_cfg.get("cache_ttl", "5m")
-        if _ttl in {"5m", "1h"}:
-            agent._cache_ttl = _ttl
-        elif _ttl == AUTO_CACHE_TTL:
-            # Decided once per session from its source (a delegated child is clamped to 5m again
-            # in delegate_tool regardless).
-            from agent.session_source import session_source_for
-            agent._cache_ttl = auto_cache_ttl_for_source(session_source_for(getattr(agent, "platform", None)))
-        elif cache_ttl_means_disabled(_ttl):
-            agent._use_prompt_caching = False
-            agent._use_native_cache_layout = False
-            agent._cache_ttl = None
-            agent._cache_disabled = True
+        ttl = (_load_pc_cfg().get("prompt_caching", {}) or {}).get("cache_ttl", AUTO_CACHE_TTL)
     except Exception as exc:  # health: allow BLE001 -- init must survive any config failure; the class is logged
         # Config values and traceback frames may contain credentials.
         logger.warning(
@@ -402,6 +583,20 @@ def _init_prompt_cache_config(agent):
             "configuration imports work again.",
             type(exc).__name__,
         )
+    agent._cache_ttl = "5m"
+    # Auto takes the send-time route clamp (Bedrock legacy 5m) even when a fork copies a 1h tier.
+    agent._cache_ttl_auto = ttl == AUTO_CACHE_TTL
+    if ttl in ("5m", "1h"):  # a tuple: an unhashable YAML value (a list) must not raise here
+        agent._cache_ttl = ttl
+    elif ttl == AUTO_CACHE_TTL and not getattr(agent, "side_agent", False):
+        # From the session's source (delegate_tool clamps children to 5m; a side agent keeps 5m); a 1h
+        # choice starts on 5m and upgrades once its 5m entry first expires (prompt_cache_lifecycle.tier).
+        agent._cache_ttl = auto_start_cache_ttl(agent)
+    elif cache_ttl_means_disabled(ttl):
+        agent._use_prompt_caching = False
+        agent._use_native_cache_layout = False
+        agent._cache_ttl = None
+        agent._cache_disabled = True
 
 
 def _init_turn_state(agent, run_budget_seconds):
@@ -445,7 +640,7 @@ def _print_key_banner(key, label: str, warn_missing: bool = False) -> None:
 def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     """anthropic_messages: native Anthropic SDK (or AnthropicBedrock for Bedrock+Claude)."""
     from agent.anthropic_adapter import build_anthropic_client
-    from agent.anthropic_credentials import resolve_anthropic_token
+    from agent.anthropic_credentials import native_anthropic_fallback_token
     agent.client = None
     agent._client_kwargs = {}
     agent._anthropic_base_url = base_url
@@ -460,7 +655,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # must use their own key or Anthropic credentials leak to third-party endpoints.
     # Falling back would send Anthropic credentials to third-party endpoints (Fixes #1739, #minimax-401).
     _is_native_anthropic = agent.provider == "anthropic"
-    effective_key = api_key or (resolve_anthropic_token(model=getattr(agent, "model", None)) if _is_native_anthropic else None) or ""
+    effective_key = api_key or (native_anthropic_fallback_token(base_url, model=getattr(agent, "model", None)) if _is_native_anthropic else None) or ""
 
     # MiniMax OAuth tokens live ~15 min and the SDK freezes api_key at construction, so use a
     # callable provider: build_anthropic_client mints a fresh bearer per request (re-reading
@@ -858,30 +1053,14 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
             source = "Anthropic-compatible endpoint"
         else:
             source = "Claude via OpenRouter"
-        print(f"💾 Prompt caching: ENABLED ({source}, {agent._cache_ttl} TTL)")
-
-
-def _publish_session_id(session_id: str) -> None:
-    """Expose the session ID to tools via ContextVar (+ legacy os.environ fallback).
-
-    If the ContextVar bridge fails to import, keep the root-agent env fallback but never let
-    delegated construction publish a child ID process-wide.
-    """
-    try:
-        from gateway.session_context import set_current_session_id
-        set_current_session_id(session_id)
-    except Exception:
-        try:
-            from agent.delegation_context import is_delegated_child_context
-            delegated_child = is_delegated_child_context()
-        except Exception:
-            delegated_child = False
-        if not delegated_child:
-            os.environ["HERMES_SESSION_ID"] = session_id
+        from agent.prompt_caching import effective_cache_ttl
+        ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model,
+                                  base_url=agent.base_url or "", auto=agent._cache_ttl_auto)
+        print(f"💾 Prompt caching: ENABLED ({source}, {ttl} TTL)")
 
 
 def _init_session_state(agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
-    checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb):
+    checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb, persistence=None):
     agent.session_start = datetime.now()
     agent.session_id = session_id or new_session_id(agent.session_start)
     _publish_session_id(agent.session_id)
@@ -892,14 +1071,14 @@ def _init_session_state(agent, session_id, session_db, parent_session_id, reason
     _set_defaults(agent, _SESSION_STATE)
 
     # Filesystem checkpoint manager (transparent — not a tool)
-    from tools.checkpoint_manager import CheckpointManager
+    from agent.checkpoints.manager import CheckpointManager
     agent._checkpoint_mgr = CheckpointManager(
         enabled=checkpoints_enabled, max_snapshots=checkpoint_max_snapshots,
         max_total_size_mb=checkpoint_max_total_size_mb,
         max_file_size_mb=checkpoint_max_file_size_mb,
     )
 
-    agent._session_db = session_db  # optional SQLite store (CLI/gateway-provided)
+    agent._session_db, agent.persistence = session_db, persistence  # optional store and its storage interface
     agent._parent_session_id = parent_session_id
     agent._session_init_model_config = {
         "max_iterations": agent.max_iterations,
@@ -935,10 +1114,10 @@ def _apply_display_config(agent, _agent_cfg, platform):
             _model_section.get("lmstudio_load_mode"),
         )
 
-    # model.streaming=false seeds _disable_streaming (the loop's runtime fallback) for
-    # backends with broken streaming tool calls. Session-scoped; orthogonal to display.streaming.
+    # model.streaming=false seeds _disable_streaming (the loop's runtime fallback) for backends with broken
+    # streaming tool calls; a route change resets to this seed (route_verdicts). Orthogonal to display.streaming.
     _streaming = str(_model_section.get("streaming", "true")).strip().lower()
-    agent._disable_streaming = _streaming in {"false", "0", "no", "off"}
+    agent._disable_streaming = agent._disable_streaming_seed = _streaming in {"false", "0", "no", "off"}
     if not agent._disable_streaming and _streaming not in {"true", "1", "yes", "on"}:
         logger.warning(
             "Invalid model.streaming=%r; expected a boolean. Using streaming (default).",
@@ -956,44 +1135,6 @@ def _apply_display_config(agent, _agent_cfg, platform):
         _ra().logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
 
 
-def _memory_provider_init_kwargs(agent, platform) -> dict[str, Any]:
-    """Scoping kwargs for ``MemoryManager.initialize_all`` (status_callback is CLI-only:
-    gateway status travels a different path and the indicator no-ops without it)."""
-    kwargs = {
-        "session_id": agent.session_id,
-        "platform": platform or "cli",
-        "hermes_home": str(get_hermes_home()),
-        # platform="cron" (scheduler) / "subagent" (delegate_task) → providers skip writes (MemoryProvider.initialize).
-        "agent_context": platform if platform in ("cron", "subagent") else "primary",
-    }
-    if kwargs["platform"] == "cli":
-        kwargs["warning_callback"] = agent._emit_warning
-        kwargs["status_callback"] = agent._emit_status
-    # Session title (e.g. honcho derives chat-scoped session keys from it).
-    if agent._session_db:
-        with suppress(Exception):
-            _st = agent._session_db.get_session_title(agent.session_id)
-            if _st:
-                kwargs["session_title"] = _st
-                _source = agent._session_db.get_session_title_source(agent.session_id)
-                if _source:
-                    kwargs["session_title_source"] = _source
-    # Gateway user/chat identity for per-user scoping (gateway_session_key: stable per-chat
-    # Honcho session isolation).
-    for _ident in _GATEWAY_IDENTITY_PARAMS:
-        _val = getattr(agent, f"_{_ident}")
-        if _val:
-            kwargs[_ident] = _val
-    if agent.session_cwd:
-        kwargs["cwd"] = agent.session_cwd
-    # Profile identity for per-profile provider scoping
-    with suppress(Exception):
-        from hermes_cli.profiles import get_active_profile_name
-        kwargs["agent_identity"] = get_active_profile_name()
-        kwargs["agent_workspace"] = "hermes"
-    return kwargs
-
-
 def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
     # Persistent memory (MEMORY.md + USER.md) — loaded from disk
     agent._memory_store = None
@@ -1003,8 +1144,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
     agent._turns_since_memory = 0
     agent._iters_since_skill = 0
     from agent.safe_worker_policy import safe_worker_enabled
-
-    if safe_worker_enabled():
+    from tools.hosted_tool_policy import host_feature_enabled
+    if safe_worker_enabled() or not host_feature_enabled("builtin_memory"):  # hosted: not the agent's memory
         agent._memory_manager = None
         return
     # skip_memory skips the external *provider*; enabled_toolsets=["memory"] still gets the
@@ -1028,6 +1169,11 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
             agent._memory_enabled, agent._user_profile_enabled = get_builtin_memory_store_flags(
                 _agent_cfg
             )
+            # A fork that holds the provider only for the checkpoint gate (memory_agent_context="subagent",
+            # skip_memory=False) keeps MEMORY.md/USER.md out of its prompt, as skip_memory=True did; a
+            # requested memory toolset still gets the store, exactly as with the gate off.
+            if getattr(agent, "memory_agent_context", None) == "subagent" and not _memory_toolset_requested:
+                agent._memory_enabled = agent._user_profile_enabled = False
             agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
             if agent._memory_enabled or agent._user_profile_enabled:
                 agent._memory_store = MemoryStore(
@@ -1051,7 +1197,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
             if not is_core_memory_provider(_mem_provider_name):
                 from agent.memory_manager import MemoryManager as _MemoryManager
                 agent._memory_manager = _MemoryManager()
-                _mp = resolve_memory_provider(_mem_provider_name, say=agent._emit_startup_warning)
+                _mp = resolve_memory_provider(_mem_provider_name, say=agent._emit_startup_warning, agent=agent)
                 if _mp is not None:
                     agent._memory_manager.add_provider(_mp)
                 if agent._memory_manager.providers and agent._memory_manager.initialize_for_agent(
@@ -1136,6 +1282,152 @@ def _apply_agent_section(agent, _agent_cfg):
         agent._auto_recovery_cycles = max(int(_agent_section.get("auto_recovery_cycles", 5)), 0)
     except (TypeError, ValueError):
         agent._auto_recovery_cycles = 5
+
+
+def _positive_int(raw: Any, *, reject: tuple = ()) -> Optional[int]:
+    """``int(raw)`` when positive, else None. ``reject`` lists types refused outright (bool, float)."""
+    if reject and isinstance(raw, reject):
+        return None
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _compression_threshold(agent, cfg: dict[str, Any]) -> tuple[float, bool]:
+    """Global threshold merged with the per-model override; stashes the autoraise notice.
+    Codex gpt-5.4/5.5 raise to 85% (272K cap → 50% would compact at ~136K); the opt-out flag
+    restores the global value, and the notice has its own display gate."""
+    threshold = float(cfg.get("threshold", 0.50))
+    autoraise = _cfg_flag(cfg, "codex_gpt55_autoraise", True)
+    notice_enabled = _cfg_flag(cfg, "codex_gpt55_autoraise_notice", True)
+    agent._compression_threshold_autoraised = None
+    with suppress(Exception):
+        from agent.auxiliary_client import (
+            _compression_threshold_for_model as _cthresh_fn,
+            _is_codex_gpt54_or_gpt55 as _is_codex_gpt54_or_gpt55_fn,
+            _is_codex_spark as _is_codex_spark_fn,
+        )
+        _model_cthresh = _cthresh_fn(
+            agent.model, agent.provider, allow_codex_gpt55_autoraise=autoraise,
+        )
+        # Codex autoraises apply only when they RAISE; Arcee Trinity keeps its
+        # unconditional override.
+        threshold, agent._compression_threshold_autoraised = _resolve_compression_threshold(
+            threshold,
+            _model_cthresh,
+            model=agent.model,
+            is_codex_autoraise=(
+                _is_codex_gpt54_or_gpt55_fn(agent.model, agent.provider)
+                or _is_codex_spark_fn(agent.model, agent.provider)
+            ),
+        )
+    return threshold, notice_enabled
+
+
+def _compression_codex_settings(cfg: dict[str, Any]) -> tuple[str, bool, Optional[int]]:
+    """``codex_app_server_auto`` / ``codex_responses_native`` / ``codex_responses_compact_threshold``."""
+    app_server_auto = str(cfg.get("codex_app_server_auto", "native") or "native").lower()
+    if app_server_auto not in {"native", "hermes", "off"}:
+        _ra().logger.warning(
+            "Invalid compression.codex_app_server_auto=%r; using 'native'. "
+            "Valid values are: native, hermes, off.",
+            app_server_auto,
+        )
+        app_server_auto = "native"
+    # Native Responses server-side compaction (opt-in; gate in agent/native_compaction.py).
+    # Truthy coercion so "false"/"off" strings stay disabled.
+    responses_native = is_truthy_value(cfg.get("codex_responses_native", False))
+    _raw = cfg.get("codex_responses_compact_threshold")
+    compact_threshold = None
+    if _raw is not None:
+        compact_threshold = _positive_int(_raw, reject=(bool, float))
+        if compact_threshold is None:
+            _ra().logger.warning(
+                "Invalid compression.codex_responses_compact_threshold=%r; "
+                "using the automatic threshold derived from local compression.",
+                _raw,
+            )
+    return app_server_auto, responses_native, compact_threshold
+
+
+def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
+    """Parse the ``compression`` section. Defaults here MUST match DEFAULT_CONFIG."""
+    cfg = _cfg_dict(_agent_cfg, "compression")
+    threshold, autoraise_notice_enabled = _compression_threshold(agent, cfg)
+    # Plain int()/float() coercions raise on garbage; evaluated up front, in config order.
+    target_ratio = float(cfg.get("target_ratio", 0.20))
+    protect_last = int(cfg.get("protect_last_n", 20))
+    # max_attempts: retry rounds before "max compression attempts reached"; some sessions
+    # need >3 (incompressible tool schemas). Default 3, floor 1, cap 10.
+    max_attempts = _parse_config_int(cfg.get("max_attempts", 3), 3)
+    if max_attempts < 1:
+        max_attempts = 3
+    # threshold_tokens: absolute cap (lower of ratio threshold and this); clamped to the window at
+    # apply-time. Explicit null is the ratio-only opt-out and stays None.
+    threshold_tokens = cfg.get("threshold_tokens", cfg_get(DEFAULT_CONFIG, "compression", "threshold_tokens"))
+    if threshold_tokens is not None:
+        threshold_tokens = _positive_int(threshold_tokens)
+    # Non-system head messages to protect (system prompt is always protected); 0 is a
+    # legitimate "system prompt + summary + tail".
+    protect_first = max(0, int(cfg.get("protect_first_n", 3)))
+    checkpoint_required = is_truthy_value(cfg.get("checkpoint_required"), default=False)
+    from agent.conversation_compression_checkpoint import _refuse_checkpoint_required_on_codex_app_server
+    _refuse_checkpoint_required_on_codex_app_server(checkpoint_required, getattr(agent, "api_mode", None))
+    app_server_auto, responses_native, compact_threshold = _compression_codex_settings(cfg)
+    # Opt-in idle compaction: compact up front when a session resumes after this many
+    # seconds idle (0 = disabled). Consumed by build_turn_context().
+    idle_compact_after_seconds = max(0, int(cfg.get("idle_compact_after_seconds", 0)))
+    return CompressionSettings(
+        threshold=threshold,
+        autoraise_notice_enabled=autoraise_notice_enabled,
+        enabled=_cfg_flag(cfg, "enabled", True),
+        target_ratio=target_ratio,
+        protect_last=protect_last,
+        # "lean" keeps a clamped 2.5%/10K-25K verbatim tail (continuity rides the summary);
+        # "legacy" restores the 0.20*threshold tail. Unknown → lean inside the compressor.
+        tail_mode=str(cfg.get("tail_mode", "lean")).strip().lower(),
+        # Actionable user messages guaranteed to survive in the tail (default 1, floor 1).
+        min_tail_users=max(1, _parse_config_int(cfg.get("min_tail_user_messages", 1), 1)),
+        max_attempts=min(max_attempts, 10),
+        # Opt-in proactive tool-result prune trigger (0 = disabled; negatives = disabled).
+        proactive_prune_tokens=max(0, _parse_config_int(cfg.get("proactive_prune_tokens", 0), 0)),
+        proactive_prune_min_chars=_parse_config_int(
+            cfg.get("proactive_prune_min_result_chars", 8000), 8000
+        ),
+        proactive_prune_min_reclaim=max(
+            0, _parse_config_int(cfg.get("proactive_prune_min_reclaim_tokens", 4096), 4096)
+        ),
+        protect_first=protect_first,
+        abort_on_summary_failure=_cfg_flag(cfg, "abort_on_summary_failure", False),
+        # Per-model threshold overrides: keys substring-matched against the model name
+        # (longest match wins); {} = global threshold for all models.
+        model_thresholds={
+            str(k): float(v) for k, v in _cfg_dict(cfg, "model_thresholds").items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        },
+        threshold_tokens=threshold_tokens,
+        checkpoint_required=checkpoint_required,
+        # In-place compaction: no session-id rotation. default=True MUST match DEFAULT_CONFIG
+        # (a False default flipped agents into rotation mode when the key was omitted).
+        in_place=is_truthy_value(cfg.get("in_place"), default=True),
+        # Opt-in: micro-compaction rewrites sent history per turn (breaks the cache prefix).
+        micro_compact=is_truthy_value(cfg.get("micro_compact"), default=False),
+        # Pass cadence in completed turns; each pass costs one prompt-cache break (>= 1).
+        micro_compact_every_n_turns=max(
+            1, _parse_config_int(cfg.get("micro_compact_every_n_turns", 1), 1)
+        ),
+        # Rolling-summary defrag threshold, in tokens.
+        micro_compact_defrag_tokens=max(
+            1, _parse_config_int(cfg.get("micro_compact_defrag_threshold_tokens", 2000), 2000)
+        ),
+        codex_app_server_auto=app_server_auto,
+        codex_responses_native=responses_native,
+        codex_responses_compact_threshold=compact_threshold,
+        idle_compact_after_seconds=idle_compact_after_seconds,
+        prepare_ahead=is_truthy_value(cfg.get("prepare_ahead"), default=False),
+    )
 
 
 def _warn_invalid_config_int(
@@ -1493,24 +1785,25 @@ def _select_context_engine(_agent_cfg):
 
 
 def _compressor_max_tokens(agent):
-    """``agent.max_tokens``, or the native-Gemini adapter default when unset: generateContent
-    still sends maxOutputTokens=65,535 and the threshold is pct×(window − max_tokens), so
-    reserving 0 let the provider 400 before compaction fired."""
+    """``agent.max_tokens``, or the provider's implicit output reservation when unset (native Gemini
+    still sends maxOutputTokens=65,535 so reserving 0 let the provider 400 before compaction fired)."""
     if agent.max_tokens is not None:
         return agent.max_tokens
     with suppress(Exception):
-        from agent.gemini_native_adapter import (
-            GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, is_native_gemini_base_url
-        )
-        _gemini_provider = str(agent.provider or "").strip().lower() in {
-            "gemini", "google", "google-gemini", "google-ai-studio",
-        }
-        if _gemini_provider or is_native_gemini_base_url(agent.base_url):
-            return GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-    return None
+        from providers import get_provider_profile
+        profile = get_provider_profile(getattr(agent, "provider", "") or "")
+        reserved = profile.implicit_max_output_tokens(
+            model=getattr(agent, "model", None), base_url=str(getattr(agent, "base_url", "") or ""),
+        ) if profile is not None else None
+        if reserved is not None:
+            return reserved
+    from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+    from agent.gemini_urls import is_native_gemini_base_url
+    return GEMINI_DEFAULT_MAX_OUTPUT_TOKENS if is_native_gemini_base_url(agent.base_url) else None
 
 
-def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db):
+def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
+                          persistence=None):
     _selected_engine = _select_context_engine(_agent_cfg)
     if _selected_engine is not None:
         agent.context_compressor = _selected_engine
@@ -1554,8 +1847,10 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
+        from agent.conversation_compression import context_engine_persistence, context_engine_session_db
         with suppress(Exception):
-            _bind_session_state(session_db=session_db, session_id=agent.session_id)
+            _bind_session_state(session_db=context_engine_session_db(agent, session_db), session_id=agent.session_id,
+                                **context_engine_persistence(_bind_session_state, persistence))
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
     _cc = agent.context_compressor
@@ -1600,7 +1895,7 @@ def _enforce_minimum_context(agent):
     # A local Ollama server serves num_ctx, not the GGUF's advertised window: a Modelfile or
     # model.ollama_num_ctx at 64K+ is a usable window even when the metadata says 40K (#100437).
     # Only a local endpoint can honour num_ctx, so a stale override never admits a hosted model.
-    if agent._ollama_num_ctx and agent.base_url and is_local_endpoint(agent.base_url):
+    if agent._ollama_num_ctx and is_local_server(agent.base_url, agent.provider):
         _ctx = max(_ctx or 0, agent._ollama_num_ctx)
     _allow_lmstudio_explicit_below_floor = (
         str(agent.provider or "").strip().lower() == "lmstudio"
@@ -1610,7 +1905,7 @@ def _enforce_minimum_context(agent):
     )
     if _ctx and _ctx < MINIMUM_CONTEXT_LENGTH and not _allow_lmstudio_explicit_below_floor:
         floor_k = MINIMUM_CONTEXT_LENGTH // 1000
-        if agent.base_url and is_local_endpoint(agent.base_url):
+        if is_local_server(agent.base_url, agent.provider):
             # Any OpenAI-compatible local server (llama.cpp, vLLM, Ollama, ...) — the window is the
             # server's runtime setting, not the model's; never assume Ollama here (#87075).
             remedy = (
@@ -1716,6 +2011,34 @@ def _init_usage_state(agent):
     _set_defaults(agent, _USAGE_STATE)
 
 
+# Per-session usage accounting.
+_USAGE_STATE: dict[str, Any] = {
+    "_user_turn_count": 0,
+    "_is_user_initiated_turn": False,  # first API call of a user turn (provider request_headers attribution)
+    # Usage anchors (agent/usage_anchor.py): last response's exact usage + transcript
+    # snapshot; invalidated on compaction/session switch so stale anchors never suppress compression.
+    "_usage_anchor": None,
+    "_turn_base_usage_anchor": None,
+    "_request_pressure_anchored": False,  # whether the last pressure figure came from the anchor
+    # Cumulative token usage for the session
+    "session_prompt_tokens": 0,
+    "session_completion_tokens": 0,
+    "session_total_tokens": 0,
+    "session_api_calls": 0,
+    "session_input_tokens": 0,
+    "session_output_tokens": 0,
+    "session_cache_read_tokens": 0,
+    "session_cache_write_tokens": 0,
+    "session_reasoning_tokens": 0,
+    "session_estimated_cost_usd": 0.0,
+    "session_cost_status": "unknown",
+    "session_cost_source": "none",
+    # Status-bar latency/velocity history (last 10 calls), shared by loop + codex_runtime.
+    "_api_latency_history": lambda: deque(maxlen=10),
+    "_api_output_history": lambda: deque(maxlen=10),
+}
+
+
 def init_agent(
     agent, base_url: str | None = None, api_key: str | None = None, provider: str | None = None, api_mode: str | None = None,
     acp_command: str | None = None, acp_args: list[str] | None = None, command: str | None = None,
@@ -1723,7 +2046,6 @@ def init_agent(
     enabled_toolsets: list[str] | None = None, disabled_toolsets: list[str] | None = None,
     save_trajectories: bool = False, verbose_logging: bool = False, quiet_mode: bool = False,
     tool_progress_mode: str = "all", ephemeral_system_prompt: str | None = None,
-    system_prompt_override: str | None = None,
     log_prefix_chars: int = 100, log_prefix: str = "", providers_allowed: list[str] | None = None,
     providers_ignored: list[str] | None = None, providers_order: list[str] | None = None,
     provider_sort: str | None = None, provider_require_parameters: bool = False,
@@ -1748,13 +2070,13 @@ def init_agent(
     chat_id: str | None = None, chat_name: str | None = None, chat_type: str | None = None, thread_id: str | None = None,
     gateway_session_key: str | None = None, skip_context_files: bool = False,
     load_soul_identity: bool = False, skip_memory: bool = False,
-    skip_background_review: bool = False, session_db=None, parent_session_id: str | None = None,
+    skip_background_review: bool = False, session_db=None, persistence=None, parent_session_id: str | None = None,
     iteration_budget: IterationBudget = None, run_budget_seconds: Optional[float] = None,
     fallback_model: dict[str, Any] | None = None, credential_pool=None, checkpoints_enabled: bool = False,
     checkpoint_max_snapshots: int = 20, checkpoint_max_total_size_mb: int = 500,
     checkpoint_max_file_size_mb: int = 10, pass_session_id: bool = False,
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
-    side_agent: bool = False, memory_manager=None,
+    side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
@@ -1833,10 +2155,11 @@ def init_agent(
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
+    persistence = persistence if persistence is not None else stand_in_interface(session_db)
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,
-    )
+        persistence=persistence)
 
     # Load config once for memory, skills, and compression sections
     try:
@@ -1861,7 +2184,8 @@ def init_agent(
     _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
         agent, _agent_cfg, base_url
     )
-    _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db)
+    _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
+                          persistence=persistence)
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)
