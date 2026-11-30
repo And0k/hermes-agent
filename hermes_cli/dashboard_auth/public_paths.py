@@ -26,9 +26,8 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset({
     # handler verifies — the JWT, not this allowlist, is the security boundary.
     "/api/cron/fire",
     # Session-attach handshake for a second client of an already-open chat
-    # (``hermes_cli/shared_session_attach.py``). NOT a credential-free door: the
-    # handler serves loopback peers only and answers solely for a lease THIS
-    # process holds, so an off-host caller gets 403 from the handler itself. What
-    # the reply carries is a single-use socket ticket for one session, not a
-    # standing credential.
+    # (``hermes_cli/shared_session_attach.py``). Cookie-free by design: the caller is another
+    # Hermes process at this host, and the handler is the boundary — loopback peers only, and it
+    # answers solely for a lease THIS process holds. A bare GET carries no session parameters and
+    # answers a 200 capability line instead of serving anything (see ``web_routers/attach.py``).
     "/api/session-attach"})

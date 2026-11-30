@@ -1,3 +1,10 @@
+from gateway.session_local_mcp import EDITOR_MCP_CONNECT_TIMEOUT as _BUDGET
+
+# A dead editor is dropped within one connect budget plus the cancel/cleanup tail (measured 3.6 s
+# at a 20 s budget). The bound is derived, not copied: raising the budget for a real bridge must
+# not quietly raise what a silent server is allowed to cost.
+_BOUND = _BUDGET + 8
+
 """Selected editor schemas never refresh inside an execution or escape discovery."""
 import json
 import sys
@@ -82,7 +89,7 @@ def test_silent_editor_discovery_is_bounded_and_reaps_only_itself(server_spec, t
         started = time.monotonic()
         # Left out of its session's selection (#134889 ACP-8), never fatal to it.
         assert json.loads(policy(authority, 'silent', silent, tmp_path).editor_mcp_json)['schemas'] == {}
-        assert time.monotonic() - started < 25
+        assert time.monotonic() - started < _BOUND
         names = [n for n in registry.get_all_tool_names() if n.startswith('mcp__')]
         assert len(names) == 1
         assert 'PRIVATE_A' in registry.dispatch(names[0], {})

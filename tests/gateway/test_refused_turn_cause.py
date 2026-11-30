@@ -11,7 +11,7 @@ as the model's refusal, and the audit watching the thread blocked the card for a
 """
 import pytest
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def _refusal(reason, field=None, detail=None):

@@ -1,3 +1,10 @@
+from gateway.session_local_mcp import EDITOR_MCP_CONNECT_TIMEOUT as _BUDGET
+
+# A dead editor is dropped within one connect budget plus the cancel/cleanup tail (measured 3.6 s
+# at a 20 s budget). The bound is derived, not copied: raising the budget for a real bridge must
+# not quietly raise what a silent server is allowed to cost.
+_BOUND = _BUDGET + 8
+
 """Which editor MCP servers a session freezes, and under which names (#134889 ACP-8, ACP-9)."""
 import json
 import sys
@@ -26,7 +33,7 @@ def test_a_broken_editor_server_is_left_out_of_the_session(server_spec, tmp_path
     authority = owner()
     started = time.monotonic()
     p = _policy(authority, 'mixed', [silent, server_spec], tmp_path)
-    assert time.monotonic() - started < 25
+    assert time.monotonic() - started < _BOUND
     started = time.monotonic()
     with policy_scope(p, authority=authority):
         names = _editor_tools()

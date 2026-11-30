@@ -844,7 +844,7 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     own the persona verbatim (e.g. the Home Assistant voice path) use this.
     """
     override = getattr(agent, "system_prompt_override", None)
-    if override is not None:
+    if isinstance(override, str):
         agent._cached_system_prompt_static = ""
         return override
     parts = build_system_prompt_parts(agent, system_message=system_message)

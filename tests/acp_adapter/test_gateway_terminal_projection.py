@@ -170,7 +170,7 @@ async def test_a_failed_turn_without_copy_names_the_cause_it_recorded():
     """A turn that died before the agent ran has no ``final_response``, only the result's ``error``
     (``record_unexecuted_failure``): the refusal must name that cause, not fall back to the generic
     apology. Measured from a lost ACP turn whose cause was ``acp_mcp_discovery_failed``."""
-    cause = ("RuntimeStoreError: acp_mcp_discovery_failed "
+    cause = ("AuthorityRefusal: acp_mcp_discovery_failed "
              "(editor.mcp_servers: editor server(s) 't3-code' did not connect)")
     agent = agent_with_admission()
     await agent._project({'session_id': 's', 'type': 'message.complete', 'admission_id': 'current',
@@ -187,7 +187,7 @@ async def test_a_failed_turn_without_copy_names_the_cause_it_recorded():
 @pytest.mark.asyncio
 async def test_a_receipt_recovered_failure_keeps_the_cause_it_recorded():
     """The same cause rides a receipt: a retried submit reads it off the recorded result."""
-    cause = "RuntimeStoreError: acp_mcp_discovery_failed (editor.mcp_servers: 't3-code' did not connect)"
+    cause = "AuthorityRefusal: acp_mcp_discovery_failed (editor.mcp_servers: 't3-code' did not connect)"
     agent = agent_with_admission()
 
     async def rpc(method, **_kwargs):
@@ -206,11 +206,11 @@ def test_a_local_failure_names_its_exception_and_its_detail():
     """``exception_cause`` is what the gateway records for a local operator's failed turn: the class,
     the message, and the refusal's ``field``/``detail`` — the server a discovery refusal names."""
     from agent.turn_failure_copy import exception_cause
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     refusal = RuntimeStoreError('acp_mcp_discovery_failed', field='editor.mcp_servers',
                                 detail="editor server(s) 't3-code' did not connect")
-    assert exception_cause(refusal) == ("RuntimeStoreError: acp_mcp_discovery_failed "
+    assert exception_cause(refusal) == ("AuthorityRefusal: acp_mcp_discovery_failed "
                                         "(editor.mcp_servers: editor server(s) 't3-code' did not connect)")
     assert exception_cause(TimeoutError('slow')) == 'TimeoutError: slow'
 

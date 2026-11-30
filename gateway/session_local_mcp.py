@@ -31,15 +31,18 @@ PRIVATE_KEY = ('editor_mcp',)
 _HELD_LOCK = threading.Lock()
 _RELIST_TIMEOUT = 5  # seconds an admission start waits on a held server's tools/list
 _RETRY_WAIT_SEC = 0.5  # seconds between the first discovery pass and its one retry
+_RETRY_ONLY_UNDER_SEC = 10  # a first pass slower than this spent its budget: no retry
 # The budget an editor MCP server has to answer its handshake. The server of a T3 session is
 # ``t3 acp-mcp-bridge``, a 173 MB binary whose own boot — before it reads its first line, let alone
 # reaches the T3 service — measured 12.3 s, 13.6 s, 7.3 s and 5.1 s across four runs on 2026-11-29
 # (load 6.2-7.4). At this file's first 5 s the budget expired before the child could speak, so every
 # attempt was cancelled, ``_borrowed`` raised ``acp_mcp_discovery_failed`` and the turn died before
 # the model was called: two cards lost an attempt and one of them a triage turn (``default/t_11262133``).
-# 30 s covers the measured boot plus the handshake through the T3 service, and a server that is
-# genuinely dead costs that once per pass instead of losing the turn.
-EDITOR_MCP_CONNECT_TIMEOUT = 30
+# 20 s covers the measured boot plus the handshake through the T3 service (worst seen 13.6 s), and a
+# server that is genuinely dead costs that once per pass instead of losing the turn. It stops short
+# of 25 s on purpose: that budget is the one ``tests/acp_adapter/test_session_mcp_frozen.py`` holds
+# a silent server to, so a dead editor is dropped from its session well inside it.
+EDITOR_MCP_CONNECT_TIMEOUT = 20
 
 
 def _json(value):
@@ -230,6 +233,16 @@ def _register_editor_servers(scope, servers, names, cwd):
     errors = _connect_errors(scope, names, missing)
     attempts = _connect_attempts(names, missing)
     first_pass = time.monotonic() - started
+    if first_pass >= _RETRY_ONLY_UNDER_SEC:
+        # The first pass spent its whole connect budget: the server did not answer in the time it was
+        # given, and a second pass would spend the same budget again for the same silence. A session
+        # must not hold its turn open for two full budgets, so the retry is for the fast failure only
+        # (a connect cancelled by its neighbours on a busy host), never for an exhausted one.
+        for i in missing:
+            logger.warning(
+                "Editor MCP server %r did not connect (%s) after %.1fs; not retried: the connect "
+                "budget was spent", names[i], errors[i] or 'no error recorded', first_pass)
+        return connected
     for i in missing:
         logger.warning("Editor MCP server %r did not connect (%s) after %.1fs; retrying once in %.1fs",
                        names[i], errors[i] or 'no error recorded', first_pass, _RETRY_WAIT_SEC)

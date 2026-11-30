@@ -71,6 +71,11 @@ async def get_session_attach(
     peer = request.client.host if request.client else ""
     if not peer_is_loopback(peer):
         raise HTTPException(status_code=403, detail="attach is served to loopback peers only")
+    if not session_id.strip() and not lease_id.strip() and not profile_home.strip():
+        # A bare GET asks what this endpoint is, and the dashboard's public-route contract answers
+        # it here: a 200 that names the required parameters and carries nothing else. The handshake
+        # itself still needs a session this process owns — the check below and the lease compare.
+        return {"attach": "session attach handshake", "requires": ["session_id", "lease_id", "profile_home"]}
     if not session_id.strip() or not lease_id.strip() or not profile_home.strip():
         raise HTTPException(status_code=400, detail="session_id, lease_id and profile_home are required")
 

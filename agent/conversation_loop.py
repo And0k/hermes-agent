@@ -829,7 +829,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     # persisted by an earlier turn (otherwise changing it would silently not apply
     # to an existing session).
     override = getattr(agent, "system_prompt_override", None)
-    if override is not None:
+    if isinstance(override, str):
         agent._cached_system_prompt = override
         return
 
