@@ -451,3 +451,29 @@ def test_tree_digest_ignores_pycache(pm_env, monkeypatch):
     # contribute nothing in either direction.
     (tree / "Lib" / "os.py").write_text("print('stdlib')")
     assert tree_digest(tree) == before
+
+
+def test_tree_digest_ignores_ssh_runtime_marker(tmp_path: Path):
+    """A desktop SSH serve writes `.hermes-ssh-runtime-<nonce>` into the live
+    interpreter's site-packages after the store recorded its digest. When that
+    interpreter IS a store entry — the PM toolchain python every gateway and
+    serve runs — the marker landed in published bytes and every later
+    doctor/admission check demanded a reinstall from the network. Like
+    ``__pycache__`` it is runtime state; a real file beside it still counts."""
+    tree = tmp_path / "py-entry"
+    sites = tree / "Lib" / "site-packages"
+    sites.mkdir(parents=True)
+    real = sites / "mod.py"
+    real.write_text("x = 1\n")
+
+    before = tree_digest(tree)
+
+    marker = sites / ".hermes-ssh-runtime-c70e8fa612d9a890"
+    marker.write_text("pid=123\n")
+    assert tree_digest(tree) == before
+
+    marker.write_text("pid=456\n")
+    assert tree_digest(tree) == before, "the marker's content is runtime state too"
+
+    real.write_text("x = 2\n")
+    assert tree_digest(tree) != before, "a real file beside the marker still counts"

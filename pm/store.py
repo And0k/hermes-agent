@@ -20,6 +20,11 @@ from pm.filesystem import is_junction, long_root, retry_held
 # Inert desktop metadata that must never decide a package's layout or digest.
 JUNK_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".localized"})
 
+# Runtime marker a desktop SSH serve writes into the live interpreter's site-packages
+# (hermes_cli/web_server.py::_apply_ssh_owner_nonce). When that interpreter is a store
+# entry, the file is runtime state inside published bytes, never payload.
+_RUNTIME_MARKER_PREFIX = ".hermes-ssh-runtime-"
+
 
 
 ALL_TARGETS = (
@@ -346,7 +351,15 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
     ``__pycache__`` directories are skipped: CPython writes .pyc caches
     into them the first time the staged interpreter runs (uv venv/uv sync
     in a bundle build; first boot of a shipped app), so they are runtime
-    state, not package bytes — the digest is over what pm published."""
+    state, not package bytes — the digest is over what pm published.
+
+    ``.hermes-ssh-runtime-*`` markers are skipped for the same reason:
+    ``hermes_cli/web_server.py`` drops one into the live interpreter's
+    site-packages (``pid=<pid>``) so a desktop SSH serve can tell a replaced
+    runtime from a live one. When that interpreter IS a store entry — the
+    PM toolchain python that every gateway and serve runs — the marker lands
+    in published bytes and every later digest check would demand a reinstall
+    from the network."""
     import hashlib
 
     files: list[tuple[str, Path]] = []
@@ -362,6 +375,8 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
         for fname in filenames:
             path = Path(dirpath) / fname
             if skip_metadata and _is_os_metadata(path):
+                continue
+            if fname.startswith(_RUNTIME_MARKER_PREFIX):
                 continue
             files.append((path.relative_to(root).as_posix(), path))
     files.sort(key=lambda item: item[0])
