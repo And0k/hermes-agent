@@ -78,3 +78,15 @@ class TestStringTypedGuardPreserved:
         cfg.set_config_value("approvals.mode", "off")
         v = _read(tmp_path, "approvals", "mode")
         assert v == "off" and isinstance(v, str)  # not bool False
+
+    def test_unknown_approval_mode_is_refused_not_written(self, tmp_path, monkeypatch, capsys):
+        """``approvals.mode: deny`` used to be written and then load as 'manual' with a warning on
+        every turn — the mistake must fail at the write and name the valid set."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        with pytest.raises(SystemExit) as exc:
+            cfg.set_config_value("approvals.mode", "deny")
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "Invalid value for approvals.mode" in err
+        assert "manual, smart, off" in err
+        assert not (tmp_path / "config.yaml").exists()

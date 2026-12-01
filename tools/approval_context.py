@@ -8,6 +8,7 @@ gate in :mod:`tools.approval`.
 import contextvars
 import logging
 import os
+from typing import Any
 from agent.i18n import t
 from hermes_cli.config import cfg_get
 from utils import env_var_enabled, is_truthy_value
@@ -111,6 +112,49 @@ def is_viewer_turn_with_approver() -> bool:
         return False
     with live.event_stream.lock:
         return any("session:approve" in member.capabilities for member in live.subscribers.values())
+
+
+# The executing turn's ``(authority, session_id, generation)``, bound by the gateway's TurnRunner so a
+# tool can publish a prompt to the session's viewers. Command approvals are registered by the turn
+# runner itself; an ACP edit approval is raised inside a tool and has no other way to reach them.
+_TurnOwner = tuple[Any, str, int]
+_TURN_AUTHORITY: contextvars.ContextVar[_TurnOwner | None] = contextvars.ContextVar(
+    "approval_turn_authority", default=None)
+
+
+def set_turn_authority(owner: _TurnOwner | None) -> contextvars.Token:
+    """Bind (or clear, with ``None``) the executing turn's owner tuple for tools that must publish."""
+    return _TURN_AUTHORITY.set(owner)
+
+
+def get_turn_authority() -> _TurnOwner | None:
+    """The executing turn's ``(authority, session_id, generation)``, or ``None`` outside a gateway turn."""
+    return _TURN_AUTHORITY.get()
+
+
+def attached_approver(owner: _TurnOwner | None = None) -> bool:
+    """True when the turn's session has a live subscriber holding ``session:approve``.
+
+    Deliberately session-scoped, not turn-scoped: a turn an automation lane started (a
+    background-process completion, a watch notice) runs in the same attached session, and its
+    approvals are the person's business exactly as much as their own prompt's — the client is
+    sitting in the thread and can answer. Only the *absence* of such a subscriber means nobody
+    could be asked.
+    """
+    owner = owner if owner is not None else _TURN_AUTHORITY.get()
+    if not owner:
+        return False
+    authority, session_id = owner[0], owner[1]
+    live = getattr(getattr(authority, "sessions", {}), "get", lambda _sid: None)(session_id)
+    if live is None:
+        return False
+    try:
+        with live.event_stream.lock:
+            return any("session:approve" in member.capabilities
+                       for member in live.subscribers.values())
+    except Exception:
+        logger.debug("approver attachment could not be read", exc_info=True)
+        return False
 
 
 def set_current_session_key(session_key: str) -> contextvars.Token[str]:

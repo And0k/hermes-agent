@@ -36,7 +36,7 @@ class EditProposal:
     paths: tuple[str, ...] = ()
 
 
-EditApprovalRequester = Callable[[EditProposal], bool]
+EditApprovalRequester = Callable[[EditProposal], "bool | str"]
 
 _EDIT_APPROVAL_REQUESTER: ContextVar[EditApprovalRequester | None] = ContextVar("ACP_EDIT_APPROVAL_REQUESTER", default=None)
 _PERMISSION_REQUEST_IDS = count(1)
@@ -175,6 +175,22 @@ def _literal_paths(proposal: EditProposal) -> tuple[str, ...]:
     return tuple(literal)
 
 
+def _agent_cache_root() -> Path | None:
+    """The agent's own cache tree (``$HERMES_HOME/cache``), or ``None`` when the home is unreadable.
+
+    A scratch artifact — a commit message, a diff, a dump — is the agent's own working file, not a
+    project edit, so a session whose workspace policy auto-approves ``tmp`` must auto-approve these
+    too: otherwise writing one hangs the turn on a consent prompt nobody expects. Paths under it
+    that are sensitive still ask — that check runs first, on the literal and the resolved spelling.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+        return (get_hermes_home() / "cache").resolve(strict=False)
+    except (ImportError, OSError, RuntimeError):
+        # No home to compute, or a path that cannot be resolved: policy falls back to asking.
+        return None
+
+
 def should_auto_approve_edit(proposal: EditProposal, policy: str, cwd: str | None = None) -> bool:
     """Return whether an ACP edit proposal may bypass the prompt for this session.
 
@@ -198,8 +214,10 @@ def should_auto_approve_edit(proposal: EditProposal, policy: str, cwd: str | Non
         # (``/private/tmp`` on macOS since resolve() follows the symlink).
         tmp = Path(tempfile.gettempdir()).resolve(strict=False)
         ws = Path(cwd).expanduser().resolve(strict=False) if cwd else None
+        cache = _agent_cache_root()
         return all(
             path.is_relative_to(tmp) or (ws is not None and path.is_relative_to(ws))
+            or (cache is not None and path.is_relative_to(cache))
             for path in resolved)
     return False
 
@@ -224,11 +242,16 @@ def maybe_require_edit_approval(tool_name: str, arguments: dict[str, Any]) -> st
     if proposal is None:
         return None
     try:
-        approved = bool(requester(proposal))
+        answer = requester(proposal)
     except Exception as exc:
         logger.warning("ACP edit approval requester failed: %s", exc)
-        approved = False
-    return None if approved else _denied("Edit approval denied by ACP client; file was not modified.")
+        answer = False
+    # A requester that could not ask anyone says why, as a string, instead of a bare refusal: the
+    # model must learn that no consent was requested rather than that it was withheld.
+    if isinstance(answer, str):
+        logger.info("ACP edit approval not requested for %s: %s", proposal.path, answer)
+        return _denied(f"Edit approval denied: {answer}; file was not modified.")
+    return None if answer else _denied("Edit approval denied by ACP client; file was not modified.")
 
 
 def build_acp_edit_tool_call(proposal: EditProposal):

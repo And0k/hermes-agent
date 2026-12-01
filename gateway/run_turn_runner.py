@@ -258,6 +258,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise TypeError("'NoneType' object is not subscriptable")
                 generation = row.runtime_generation
                 self._approval_owner = (authority, owner_id, generation)
+        # Tools that publish a prompt of their own (the ACP edit approval) read the owner from this
+        # contextvar; cleared every turn so a reused thread never inherits the previous turn's owner.
+        from tools import approval_context
+        approval_context.set_turn_authority(self._approval_owner)
+        if self._approval_owner is None:
+            logger.info("turn has no session authority owner: a prompt raised in it reaches no viewer "
+                        "(session_key=%s, platform=%s)",
+                        getattr(ctx, "session_key", None),
+                        getattr(getattr(ctx, "source", None), "platform", None))
 
 
     def _publish_execution(self, event_type, payload):

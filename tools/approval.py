@@ -146,6 +146,24 @@ def unregister_gateway_notify(session_key: str) -> None:
             _gateway_queues.pop(session_key, None)
 
 
+def _resolver_source() -> str:
+    """The nearest frame OUTSIDE this module: which surface committed an approval choice.
+
+    ``/approve`` and ``/deny`` come from ``gateway.slash_commands``, a card tap from
+    ``gateway.session_pending_controls.respond``, a T3 permission answer through the session
+    authority, an API run from its own module. Named in the resolution log so an approval nobody
+    remembers giving can be traced to the surface that gave it.
+    """
+    import inspect
+    frame = inspect.currentframe()
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module and module != __name__:
+            return f"{module}.{frame.f_code.co_name}"
+        frame = frame.f_back
+    return "unknown"
+
+
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
                              reason: Optional[str] = None,
@@ -160,6 +178,7 @@ def resolve_gateway_approval(session_key: str, choice: str,
     # (``choice == "once"`` covers only the leader) and the protected-write and elicitation
     # gates read ``entry.result`` directly, so an alias of "once" must already be "once" here.
     choice = canonical_approval_choice(choice)
+    source = _resolver_source()
     with _lock:
         queue = _gateway_queues.get(session_key)
         if not queue:
@@ -185,6 +204,10 @@ def resolve_gateway_approval(session_key: str, choice: str,
             if reason:
                 entry.reason = reason
             entry.event.set()
+    # Outside the lock: names the surface that committed the choice (``/approve``, a card tap, the
+    # session authority's ``respond``, an API run), so an approval nobody remembers giving is traceable.
+    logger.info("approval resolved: request=%s choice=%s by=%s session=%s",
+                request_id or "-", choice, source, session_key)
     return len(targets)
 
 

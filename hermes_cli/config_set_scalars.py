@@ -1,7 +1,14 @@
-"""Scalar coercion for ``hermes config set`` string arguments (bool/None/int/float words)."""
+"""Scalar coercion and value refusals for ``hermes config set`` string arguments.
+
+Two jobs, both about the value a set stores: coerce a ``bool``/``None``/``int``/``float`` word, and
+refuse a word the key's only owner does not accept (``approvals.mode`` reads
+:data:`hermes_cli.approval_mode.VALID_APPROVAL_MODES`).
+"""
 
 from decimal import Decimal, InvalidOperation
 from typing import Optional
+
+from hermes_cli.approval_mode import VALID_APPROVAL_MODES
 
 
 def _coerce_int(value: str):
@@ -41,3 +48,22 @@ def _quoted_bool(stripped: str) -> Optional[bool]:
         return None
     word = _SCALAR_WORDS.get(stripped[1:-1].strip().lower())
     return word if isinstance(word, bool) else None
+
+
+# Keys whose only valid words are fixed. A reader that falls back on an unknown value would otherwise
+# take a typo silently and behave as some other mode — ``approvals.mode: deny`` loads as 'manual' with
+# a warning on every turn — so the mistake fails at the write and names the valid set.
+_VALUE_CHOICES: dict[str, tuple[str, ...]] = {"approvals.mode": VALID_APPROVAL_MODES}
+
+
+def checked_value(key: str, value: str) -> str:
+    """The value ``config set`` may store for a key whose words are fixed, or a refusal naming them.
+
+    The set is the owner's, never a copy: ``approvals.mode`` reads ``VALID_APPROVAL_MODES`` from
+    `hermes_cli.approval_mode`, the module that also answers ``/approvals``.
+    """
+    choices = _VALUE_CHOICES.get(key.strip())
+    if choices is not None and str(value).strip().lower() not in choices:
+        from hermes_cli.config import _exit_invalid  # late: the facade imports this module
+        _exit_invalid(f"✗ Invalid value for {key}: {value!r} — valid values: {', '.join(choices)}.")
+    return value
