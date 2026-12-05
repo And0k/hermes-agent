@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from datetime import datetime
 import logging
 import os
 import uuid
@@ -18,6 +19,7 @@ from hermes_cli.gateway_client import GatewayClientError, connect_gateway
 from hermes_constants import get_hermes_home
 from acp_adapter.gateway_reply import GatewayReplyMixin, _text, failure_copy
 from acp_adapter.session import _translate_acp_cwd, _normalize_cwd_for_compare
+from acp_adapter.turn_record import TurnRecorder, turn_reason, turn_route
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +123,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._configs = {}
         # Session -> the owner's latest usage dict (``session.usage`` / ``session.stats``).
         self._usage = {}
+        # Every turn's fate: one JSON line per admission, plus the one line a non-normal end posts
+        # into the thread (``acp_adapter/turn_record.py``).
+        self._turns = TurnRecorder(self._home)
         self._background = set()
 
     def on_connect(self, conn):
@@ -700,7 +705,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         admission_id = await self._admission_from_receipt(client, held_id, session_id, receipt)
         if admission_id is None:
             return PromptResponse(stop_reason='end_turn')
+        # The turn this adapter observes: from its admission to the terminal that answers it.
+        started_at = datetime.now().astimezone()
         self._inflight[(session_id, admission_id)] = None
+        terminal = None
         try:
             await self._after_ack(session_id, admission_id, link, resumes)
             if session_id in self._pending_cancels:
@@ -721,6 +729,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     raise self._lost.pop(admission_id, None) or GatewayClientError(
                         self._unknown_recovery(session_id, admission_id))
                 terminal = self._terminals.pop(admission_id)
+        except Exception as exc:
+            # The transport died with this turn's runner (a stale model stream, a restarted owner):
+            # no terminal frame will ever arrive, so the failure that ended the wait is the reason.
+            await self._record_turn(session_id, admission_id, started_at, outcome="unknown", exception=exc)
+            raise
         finally:
             # Do not let one prompt tear down a newer mapping if the session has
             # already advanced while this coroutine unwinds.
@@ -730,18 +743,53 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         outcome = terminal.get("outcome")
         if outcome == "unknown":
             # Our own lost turn: the same refusal whether session.info or this completion woke us.
-            raise GatewayClientError(self._unknown_recovery(session_id, admission_id))
+            lost = GatewayClientError(self._unknown_recovery(session_id, admission_id))
+            await self._record_turn(session_id, admission_id, started_at, outcome="unknown",
+                                    terminal=terminal, exception=lost)
+            raise lost
         if outcome == "failed":
             # A failed turn must stay a failed request, but the request error is the ONLY part every
             # ACP editor renders verbatim (T3 Code shows its message, never data.details), so it
             # carries the turn's own copy: a readable cause instead of a bare "internal error". The
             # reply text was already projected as the failed turn's assistant message by
             # ``_finish_reply``; this is its second carrier for clients that drop the turn's text.
-            raise acp.RequestError(-32603, failure_copy(terminal))
+            error = acp.RequestError(-32603, failure_copy(terminal))
+            await self._record_turn(session_id, admission_id, started_at, outcome="failed", terminal=terminal)
+            raise error
+        await self._record_turn(session_id, admission_id, started_at, outcome=outcome or "completed",
+                                terminal=terminal)
         from acp_adapter.gateway_session_meta import turn_usage
         # The turn's last ``session.usage`` precedes its ``message.complete`` on the stream.
         return PromptResponse(stop_reason="cancelled" if outcome == "cancelled" else "end_turn",
                               usage=turn_usage(self._usage.get(session_id)))
+
+    async def _record_turn(self, session_id, admission_id, started_at, *, outcome, terminal=None,
+                           exception=None):
+        """This turn's one record line, and its failure line when the end owes the thread one.
+
+        The route is what the adapter already holds — the failed turn's own error surface, its last
+        usage frame, the session's committed model. The line goes out over this editor's session
+        update, ``turn_record``'s only carrier until the warden's door (suite.35) lands."""
+        terminal = terminal or {}
+        await self._turns.finish(
+            session_id=session_id, admission_id=admission_id,
+            provider=turn_route((self._snapshots.get(session_id) or {}).get("info"),
+                                self._usage.get(session_id), terminal),
+            started_at=started_at, outcome=outcome, reason=turn_reason(outcome, terminal, exception),
+            answered=bool(_text(terminal).strip()), say=self._turn_line_poster(session_id))
+
+    def _turn_line_poster(self, session_id):
+        """The adapter's own carrier for a turn's failure line: one assistant message in the thread."""
+        conn = self._conn
+        if conn is None:
+            return None
+        editor_id = self._editor_id(session_id)
+
+        async def post(text):
+            await conn.session_update(session_id=editor_id,
+                                      update=self._chunk(session_id, text + "\n"))
+
+        return post
 
     async def _admission_from_receipt(self, client, held_id, session_id, receipt):
         """The admission a ``prompt.submit`` receipt names, or None when the owner admitted nothing."""

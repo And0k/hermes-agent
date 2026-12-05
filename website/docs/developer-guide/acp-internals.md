@@ -17,6 +17,7 @@ Key implementation files:
 - `acp_adapter/permissions.py`
 - `acp_adapter/tools.py`
 - `acp_adapter/auth.py`
+- `acp_adapter/turn_record.py`
 
 ## Boot flow
 
@@ -67,6 +68,32 @@ waiting for the model suppresses the local `Operation interrupted: waiting for
 model response` status message; actual partial assistant text remains visible.
 Terminal outcomes come from the gateway's structured execution result, not from
 assistant prose or a session-wide cancellation flag.
+
+### Turn record and the failure line
+
+Every admitted turn leaves exactly one JSON line in
+`<HERMES_HOME>/logs/acp-turns.jsonl`, appended before the prompt response leaves
+the adapter. `acp_adapter/turn_record.py` is the single writer for both halves
+below. Fields: `session_id`, `admission_id`, `provider` (the `provider:model`
+the turn actually ran on — the failed turn's own error surface, else its last
+usage frame, else the session's committed route), `started_at`, `finished_at`,
+`outcome` (`completed`, `failed`, `cancelled`, `unknown`, or whatever the owner
+settled), `reason` (the turn's recorded `failure_reason` or error text; for a
+turn whose transport died before any terminal frame, the failure that ended the
+wait; otherwise the outcome) and `announced_via` (`session_update`, or `null`
+when the end posted nothing; `announce_error` says why a post could not be
+made). It is one record per admission: a resumed session that re-runs the same
+admission appends nothing.
+
+An end that is not normal — `failed`, `rolled_back`, `unknown`, or a turn whose
+runner died with the transport — posts exactly one `turn failed at <local
+time>: <reason>` message into the thread. A normal `end_turn` and the owner's
+own Stop post nothing, and neither does a turn that produced its own readable
+reply: the line exists for ends that carry no answer. The record file is the
+marker that survives the process, so the same dead turn is announced once per
+admission. The carrier today is the adapter's own session-update path; the
+warden's door takes it over once it lands, and `announced_via` names whichever
+posted.
 
 ## Major components
 
