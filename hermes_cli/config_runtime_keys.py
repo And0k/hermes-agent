@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 CORE_RUNTIME_KEYS: dict[str, str] = {
     "computer_use.backend": "plugins/computer_use/__init__.py configured_backend_name() (unset = cua)",
     "dashboard.kanban": "plugins/kanban/dashboard/plugin_api.py (bundled dashboard tab preferences)",
+    # The ACP adapter's answer door: one optional endpoint, defaulted by its reader, so a profile
+    # that never sets it carries no generated section (acp_adapter/answer_door.py door_settings()).
+    "acp.answer_door": "acp_adapter/answer_door.py door_settings() (unset = the loopback default)",
 }
 
 

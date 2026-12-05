@@ -122,8 +122,13 @@ class TurnRecorder:
         return self._known
 
     async def finish(self, *, session_id, admission_id, started_at, outcome, reason,
-                     answered=False, provider="", say=None) -> None:
-        """Append the turn's record line, and post its failure line when the end owes one."""
+                     answered=False, provider="", say=None, delivered_via=None) -> None:
+        """Append the turn's record line, and post its failure line when the end owes one.
+
+        ``delivered_via`` names the carrier the turn's answer travelled over — ``door`` (one message
+        through the warden's door) or ``acp`` (the reply) — so "the answer is the message and not the
+        reply" stays checkable after the thread scrolls away. A turn with no answer names neither.
+        """
         known = await self._already_known()
         already_recorded = admission_id in known
         finished_at = datetime.now().astimezone()
@@ -149,6 +154,8 @@ class TurnRecorder:
             "finished_at": finished_at.isoformat(timespec="seconds"),
             "outcome": outcome, "reason": reason, "announced_via": carrier,
         }
+        if delivered_via:
+            record["delivered_via"] = delivered_via
         if announce_error:
             record["announce_error"] = announce_error
         try:

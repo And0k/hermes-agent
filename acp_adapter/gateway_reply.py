@@ -67,6 +67,15 @@ def failure_details_block(payload):
     return f"\n\n<details><summary>Failure details</summary>\n\n<pre>{body}</pre>\n\n</details>"
 
 
+def answer_text(payload):
+    """The turn's answer as one message: its settled text, or — for a failed end that settled none —
+    the sentence the reply would supply, with the structured verdict the reply renders under it."""
+    text = _text(payload)
+    if payload.get("outcome") == "failed":
+        return (text or failure_copy(payload)) + failure_details_block(payload)
+    return text
+
+
 class GatewayReplyMixin:
     async def _project_tool(self, kind, sid, editor_id, aid, payload):
         """``tool.start`` / ``tool.complete`` as the in-process callbacks projected them (#134889 ACP-15)."""
@@ -97,12 +106,40 @@ class GatewayReplyMixin:
     async def _finish_reply(self, sid, editor_id, aid, payload):
         """Show the settled reply's unseen remainder, then end the turn: its reply's id closes, and a tool
         call it left open (blocked by a guard, an approval denied) ends ``failed``, as the in-process agent
-        flushed them at turn end. Shared by ``message.complete`` and a retry's terminal receipt."""
+        flushed them at turn end. Shared by ``message.complete`` and a retry's terminal receipt.
+
+        The remainder travels as one message through the door when the adapter can address the thread
+        (``acp_adapter.answer_door``): the door outlives a reply the editor lost or never rendered, so
+        the answer is the message and the reply carries no second copy. A refused door falls back to
+        the reply exactly as before, and ``delivered_via`` records which carrier took the answer.
+        """
         remainder = self._final_remainder(aid, payload)
-        if remainder and self._conn:
+        delivered = bool(remainder) and await self._post_through_door(aid, payload)
+        if remainder and not delivered and self._conn:
             await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, remainder))
         self._end_message(sid)
         await self._flush_open_tools(sid, editor_id, aid)
+        if remainder or delivered:
+            self._delivered[aid] = "door" if delivered else "acp"
+            while len(self._delivered) > 256:
+                self._delivered.pop(next(iter(self._delivered)))
+
+    async def _post_through_door(self, aid, payload):
+        """The turn's answer as one message through the door; True when the door took it.
+
+        No thread identity means no door target (an editor that names no T3 thread), and a refused
+        door means the caller's reply carries the answer: both are one ``False``, never a raise.
+        """
+        from acp_adapter.answer_door import AnswerDoor, thread_id_from_env
+        thread_id = thread_id_from_env()
+        text = answer_text(payload)
+        if not thread_id or not text.strip():
+            return False
+        door = self._answer_door or AnswerDoor.from_config()
+        outcome = await door.send(thread_id, text, aid)
+        if not outcome.delivered:
+            logger.info("answer door refused %s over %s: %s", aid, outcome.transport, outcome.reason)
+        return outcome.delivered
 
     async def _flush_open_tools(self, sid, editor_id, aid):
         """Close every call admission *aid* started and never completed (``failed``: it produced no result)."""

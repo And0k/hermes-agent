@@ -126,6 +126,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # Every turn's fate: one JSON line per admission, plus the one line a non-normal end posts
         # into the thread (``acp_adapter/turn_record.py``).
         self._turns = TurnRecorder(self._home)
+        # Admission -> which carrier the turn's answer travelled over (``"door"`` or ``"acp"``), read
+        # by this turn's record line. Set where the answer is projected (``gateway_reply``).
+        self._delivered = {}
+        # The door a turn's answer is posted through (``acp_adapter/answer_door.py``); None builds it
+        # from ``acp.answer_door`` on first use.
+        self._answer_door = None
         self._background = set()
 
     def on_connect(self, conn):
@@ -776,7 +782,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             provider=turn_route((self._snapshots.get(session_id) or {}).get("info"),
                                 self._usage.get(session_id), terminal),
             started_at=started_at, outcome=outcome, reason=turn_reason(outcome, terminal, exception),
-            answered=bool(_text(terminal).strip()), say=self._turn_line_poster(session_id))
+            answered=bool(_text(terminal).strip()), say=self._turn_line_poster(session_id),
+            delivered_via=self._delivered.pop(admission_id, None))
 
     def _turn_line_poster(self, session_id):
         """The adapter's own carrier for a turn's failure line: one assistant message in the thread."""

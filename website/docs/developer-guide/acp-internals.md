@@ -18,6 +18,7 @@ Key implementation files:
 - `acp_adapter/tools.py`
 - `acp_adapter/auth.py`
 - `acp_adapter/turn_record.py`
+- `acp_adapter/answer_door.py`
 
 ## Boot flow
 
@@ -80,10 +81,11 @@ usage frame, else the session's committed route), `started_at`, `finished_at`,
 `outcome` (`completed`, `failed`, `cancelled`, `unknown`, or whatever the owner
 settled), `reason` (the turn's recorded `failure_reason` or error text; for a
 turn whose transport died before any terminal frame, the failure that ended the
-wait; otherwise the outcome) and `announced_via` (`session_update`, or `null`
+wait; otherwise the outcome), `announced_via` (`session_update`, or `null`
 when the end posted nothing; `announce_error` says why a post could not be
-made). It is one record per admission: a resumed session that re-runs the same
-admission appends nothing.
+made) and — when the turn had an answer — `delivered_via` (`door` or `acp`, see
+[The answer door](#the-answer-door)). It is one record per admission: a resumed
+session that re-runs the same admission appends nothing.
 
 An end that is not normal — `failed`, `rolled_back`, `unknown`, or a turn whose
 runner died with the transport — posts exactly one `turn failed at <local
@@ -94,6 +96,32 @@ marker that survives the process, so the same dead turn is announced once per
 admission. The carrier today is the adapter's own session-update path; the
 warden's door takes it over once it lands, and `announced_via` names whichever
 posted.
+
+### The answer door
+
+A turn's final answer leaves the adapter through the door before the prompt
+returns: one `t3_thread_send` call to the warden's MCP server
+(`hermes-audit-warden mcp`), which writes the message through its durable
+outbox. The ACP reply is the fallback, not the primary path — an editor renders
+the reply, so a reply it lost or never rendered leaves the thread with silence,
+while a message written once survives the process.
+
+- The thread is the process's `T3CODE_THREAD_ID`, which T3 Code sets when it
+  launches the ACP agent for a thread. An editor that names no thread has no
+  door target and keeps the reply as the only carrier.
+- Transports, in this order: the loopback HTTP endpoint `acp.answer_door.url`,
+  then the stdio command `acp.answer_door.command`, both inside
+  `acp.answer_door.timeout_s` (default 3 seconds). Nothing in the adapter
+  retries in a loop: the outbox owns retries, and the adapter's two outcomes
+  are delivered or fall back.
+- A delivered answer is the message and not the reply: the ACP reply carries no
+  second copy of the text. A refused door — not running, grant refused, outbox
+  full, a transport error, a deadline — falls back to the reply exactly as
+  before, so a turn never ends without its answer in one of the two places.
+- The turn record's `delivered_via` names the carrier: `door` or `acp`. No
+  adapter code writes the T3 store; the door is the only writer.
+- The client itself is `acp_adapter/answer_door.py`: one call, one answer, no
+  verb logic and no outbox.
 
 ## Major components
 
