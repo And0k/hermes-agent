@@ -7,7 +7,7 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from tools.environments.base_session_env import _wrap_command_script
-from tools.terminal_hints import annotate_failure, annotate_masked_success
+from tools.terminal_hints import annotate_failure, annotate_masked_success, handoff_note
 
 
 class TestAnnotateFailureBasics:
@@ -95,9 +95,42 @@ class TestBoundedScan:
             assert annotate_failure("x", 1, "boom") is None
 
 
+class TestHandoffNote:
+    """The one wording for a command that outlived its wait: kill, wait, and the interval."""
+
+    def test_names_the_session_the_kill_the_wait_and_the_interval(self):
+        note = handoff_note(session_id="proc_abc", command="bash var/test.sh",
+                            wait=180, interval=180)
+        assert "proc_abc" in note and "bash var/test.sh" in note
+        assert "process_manage(action='kill', session_id='proc_abc')" in note
+        assert "process_manage(action='wait', session_id='proc_abc')" in note
+        assert "every 180s" in note
+        assert "NOT killed" in note and "do NOT re-run it" in note
+
+    def test_polling_is_named_as_the_wait_only_where_no_notice_can_arrive(self):
+        notifying = handoff_note(session_id="proc_abc", command="pytest -q",
+                                 wait=300, interval=300)
+        assert "polling is not how" in notifying
+        isolated = handoff_note(session_id="proc_abc", command="pytest -q",
+                                wait=300, interval=0, notifying=False)
+        assert "action='poll'" in isolated and "every 0s" not in isolated
+
+    def test_a_multiline_command_is_collapsed_to_one_line(self):
+        note = handoff_note(session_id="proc_x", command="pytest -q\n   --maxfail=1",
+                            wait=300, interval=60)
+        assert "pytest -q --maxfail=1" in note
+        long_note = handoff_note(session_id="proc_x", command="echo " + "y" * 400,
+                                 wait=300, interval=60)
+        assert "y" * 400 not in long_note
+
+    def test_the_124_hint_names_the_handoff_instead_of_a_dead_end(self):
+        hint = annotate_failure("sleep 999", 124, "") or ""
+        assert "hands itself to the background" in hint
+        assert "background=true" in hint
+
+
 class TestWrapperCdFailure:
     """A 126 from the session wrapper's own ``cd`` is a missing working directory, not chmod."""
-
     @pytest.mark.platforms("posix")
     def test_missing_working_directory_is_named_not_chmod(self, tmp_path):
         gone = tmp_path / "gone dir"  # never created: a deleted session cwd looks the same

@@ -565,12 +565,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _wait_for_process(
         self, proc: ProcessHandle, timeout: int = 120, *,
         bounded_capture: bool = False, watch_interrupt_tid: int | None = None,
-        output=None, yield_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
+        output=None, yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
+        timeout_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
         """Poll-based wait with interrupt checking and stdout draining (shared, not overridden).
         ``yield_handler(proc, output_so_far)``: when the tool thread is asked to yield
         (``tools.interrupt.request_yield`` — a user message arrived mid-command), the drain
         thread is stopped, the still-running process is handed to the handler and its dict
         is returned as the result; the process is NOT killed.
+        ``timeout_handler(proc, output_so_far)``: the same handoff at the DEADLINE instead of a
+        yield request, so a command that outlives the wait it was given is not killed but
+        tracked. The caller decides when to pass it (the terminal tool passes it only when the
+        timeout was the default, never an explicit bound); a handler that returns None, or
+        raises, leaves today's kill-and-report path in place.
         ``bounded_capture=True`` (foreground terminal-tool path only) retains at most
         ``tool_output.max_bytes`` in a head/tail window so a verbose subprocess cannot OOM the
         process; the default keeps full fidelity for internal consumers. Fires the activity
@@ -587,7 +593,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
-        drain_stop = threading.Event() if yield_handler is not None else None
+        drain_stop = threading.Event() if (yield_handler is not None or timeout_handler is not None) else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
         deadline = _now + timeout
@@ -598,6 +604,23 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         def _kill_and_join():
             self._kill_process(proc)
             drain_thread.join(timeout=2)
+
+        def _hand_off(handler) -> dict | None:
+            """Stop our drain, give the live process to ``handler``; None resumes the wait."""
+            nonlocal drain_thread
+            drain_stop.set()
+            drain_thread.join(timeout=1)
+            try:
+                handed = handler(proc, output.render())
+            except Exception:
+                logger.warning("foreground handoff to the background failed; continuing", exc_info=True)
+                handed = None
+            if handed is not None:
+                output.close_spill()
+                return handed
+            drain_stop.clear()
+            drain_thread = _start_drain_thread(proc, output, drain_stop)
+            return None
 
         try:
             # Poll every 2 ms for the first 50 ms, then back off toward 200 ms: an exponential
@@ -613,20 +636,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
                 if yield_handler is not None and consume_yield(watch_interrupt_tid):
-                    drain_stop.set()
-                    drain_thread.join(timeout=1)
-                    try:
-                        handed = yield_handler(proc, output.render())
-                    except Exception:
-                        logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
-                        handed = None
+                    handed = _hand_off(yield_handler)
                     if handed is not None:
-                        output.close_spill()
                         return handed
-                    drain_stop.clear()
-                    drain_thread = _start_drain_thread(proc, output, drain_stop)
                 if time.monotonic() > deadline:
                     trace.timed_out()
+                    if timeout_handler is not None and (handed := _hand_off(timeout_handler)) is not None:
+                        return handed
                     _kill_and_join()
                     rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
                     if output.total_chars == 0:
@@ -746,6 +762,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
         yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
+        timeout_handler: Callable[[ProcessHandle, str], dict] | None = None,
         allow_cwd_fallback: bool = False) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
@@ -756,6 +773,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
 
         ``bounded_capture=True`` caps stdout/stderr retention at ``tool_output.max_bytes`` WHILE the stream
         is drained (head/tail window) instead of holding the full output in memory (#64435).
+        ``timeout_handler`` is ``_wait_for_process``'s deadline handoff: with one supplied, the
+        deadline hands the live process over instead of killing it (the terminal tool passes it
+        only for an implicit timeout, never an explicit bound).
         See #94285.
 
         ``allow_cwd_fallback=True`` runs in the nearest usable ancestor when the cwd is gone and
@@ -820,7 +840,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
                     watch_interrupt_tid=parent_tid, output=output,
-                    **({"yield_handler": yield_handler} if yield_handler is not None else {}))
+                    **({"yield_handler": yield_handler} if yield_handler is not None else {}),
+                    **({"timeout_handler": timeout_handler} if timeout_handler is not None else {}))
             finally:
                 with _live_foreground_cond:
                     _live_foreground.pop(id(spawned), None)

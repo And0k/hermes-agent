@@ -34,9 +34,10 @@ from typing import Any, Dict, List, Literal, NamedTuple, Optional
 from hermes_cli.config import get_hermes_home
 
 from tools.process_registry_notifications import (
-    format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
+    format_process_notification, is_child_process_notification, should_surface_notification)
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
+from tools.process_registry_heartbeat import ProcessHeartbeatMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
@@ -77,13 +78,6 @@ WATCH_STRIKE_LIMIT = 3
 # delivered this many matches over its whole life we disable it and fall back to notify_on_complete, same as
 # the strike-limit path.
 WATCH_LIFETIME_MAX_HITS = 8
-# Heartbeat: an opt-in periodic "still running, here is the output since last time" event for
-# long bounded jobs (merge trains, full test suites, deploys). Unlike watch patterns it is
-# time-driven, so it is bounded by construction (≤ 3600/HEARTBEAT_MIN_SECONDS events per hour
-# per process) and needs no strike/lifetime breaker. The floor exists so a model cannot turn
-# it into a 5-second poll; the output slice is capped like a completion notice.
-HEARTBEAT_MIN_SECONDS = 60
-HEARTBEAT_TICK_SECONDS = 5
 # Reader final drain after a reconcile saw the direct child exit: the exited child's unread tail is at
 # most one pipe buffer (Linux pipe-max-size default 1 MiB), and the reader publishes within one select
 # interval plus that drain.
@@ -586,6 +580,11 @@ class ProcessSession:
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
+    # A quiet tick is normally skipped (a model turn is expensive and the process surfaces show
+    # "still running"). A command that handed itself off at the default wait flips this: the person
+    # is owed one notice per interval whether or not there is new output, because nothing else
+    # tells them it still runs.
+    heartbeat_always: bool = False
     total_output_chars: int = 0                 # Chars ever ingested (the buffer is a rolling tail)
     _heartbeat_last: float = field(default=0.0, repr=False)          # time of the last heartbeat (or spawn)
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
@@ -672,7 +671,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin):
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessHeartbeatMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -721,65 +720,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self.on_output = None
         self.on_close = None
         self._heartbeat_thread: Optional[threading.Thread] = None
-
-    # ── heartbeat ───────────────────────────────────────────────────────────
-    def arm_heartbeat(self, session: ProcessSession, seconds: int) -> int:
-        """Enable periodic heartbeat events for ``session``; returns the effective interval."""
-        seconds = max(int(seconds), HEARTBEAT_MIN_SECONDS)
-        session.heartbeat_seconds = seconds
-        session._heartbeat_last = time.time()
-        # The output baseline stays at spawn (field default 0), never here: the spawn call
-        # arms the heartbeat only after its bookkeeping, and a fast-starting process has
-        # already written its first lines by then. Those lines belong to the first heartbeat.
-        self._ensure_heartbeat_thread()
-        return seconds
-
-    def _ensure_heartbeat_thread(self) -> None:
-        with self._lock:
-            if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
-                return
-            self._heartbeat_thread = threading.Thread(
-                target=self._heartbeat_loop, name="process-heartbeat", daemon=True)
-            self._heartbeat_thread.start()
-
-    def _heartbeat_loop(self) -> None:
-        """One daemon thread for every heartbeat session: reader threads block on the pipe and
-        cannot keep time, and a per-process timer would leak one thread per job."""
-        while True:
-            time.sleep(HEARTBEAT_TICK_SECONDS)
-            now = time.time()
-            with self._lock:
-                due = [s for s in self._running.values()
-                       if s.heartbeat_seconds > 0 and not s.exited
-                       and now - s._heartbeat_last >= s.heartbeat_seconds]
-            for session in due:
-                self._emit_heartbeat(session, now)
-
-    def _emit_heartbeat(self, session: ProcessSession, now: float) -> None:
-        """Queue a heartbeat carrying the output since the last one. A tick with nothing new is
-        skipped outright: every queued event costs the owner a full model turn, and "still running,
-        no output" is already visible on the process surfaces (status stack, /agents dock)."""
-        session._heartbeat_last = now
-        with session._lock:
-            delta = session.total_output_chars - session._heartbeat_total_at_last
-            output = session.output_buffer[-delta:] if delta > 0 else ""
-            session._heartbeat_total_at_last = session.total_output_chars
-        if not output:
-            return
-        output, omitted = heartbeat_output_tail(output)
-        session._heartbeat_seq += 1
-        notification = {
-            **self._watch_event_base(session),
-            "type": "heartbeat",
-            "seq": session._heartbeat_seq,
-            "interval": session.heartbeat_seconds,
-            "elapsed": int(now - session.started_at) if session.started_at else 0,
-            "output": output,
-            "omitted": omitted,
-            "started_at": session.started_at,
-        }
-        _redact_process_result(notification)
-        self.completion_queue.put(notification)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:

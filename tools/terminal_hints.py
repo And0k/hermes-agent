@@ -76,8 +76,39 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
 # cover per-command. Checked after output patterns.
 _EXIT_CODE_HINTS: dict[int, str] = {
     126: "Exit 126: the file was found but is not executable — `chmod +x` it or invoke it via its interpreter (e.g. `bash script.sh`).",
-    124: "Exit 124: the command hit its timeout. Raise timeout= (foreground max 600s) or run it with background=true and notify_on_complete=true.",
+    124: "Exit 124: the command hit its timeout. Raise timeout=, omit it (a command that outlives the "
+         "default wait hands itself to the background instead), or run it with background=true and "
+         "notify_on_complete=true.",
 }
+
+
+def handoff_note(*, session_id: str, command: str, wait: int, interval: int,
+                 notifying: bool = True) -> str:
+    """The one wording for a foreground command that outlived its wait and handed itself over.
+
+    It names the three things the caller needs and nothing else: how to kill it (session id and
+    the command), how to keep waiting for it, and the interval the notices follow. ``notifying``
+    False means this session cannot receive a notice or a completion (a one-shot runner, a
+    sandbox-less HTTP call): then polling IS the wait.
+    """
+    head = " ".join((command or "").split())[:120] or "(the command)"
+    lines = [
+        f"This command outlived the {wait}s wait it was started with and was handed to the "
+        f"background as {session_id} (`{head}`) — still running, NOT killed, do NOT re-run it.",
+        f"Kill it: process_manage(action='kill', session_id='{session_id}').",
+        f"Keep waiting for it: process_manage(action='wait', session_id='{session_id}') blocks "
+        "until it exits and returns the final output; the completion line arrives by itself when "
+        "it does.",
+    ]
+    if notifying:
+        lines.append(
+            f"Progress arrives as one notice every {interval}s for as long as it runs, carrying "
+            "the output since the previous one — polling is not how you learn that.")
+    else:
+        lines.append(
+            "This session cannot receive notices or a completion, so poll it with "
+            f"process_manage(action='poll', session_id='{session_id}') until it exits.")
+    return "\n".join(lines)
 
 # The per-command wrapper runs ``builtin cd -- <cwd> || exit 126`` before the command when it
 # may not fall back (an explicit workdir; tools/environments/base_session_env.py), so a 126 whose last line is bash's error

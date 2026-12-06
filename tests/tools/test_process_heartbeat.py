@@ -13,6 +13,7 @@ import pytest
 
 import tools.process_registry as pr
 from tools.process_registry import ProcessRegistry
+from tools import process_registry_heartbeat as pr_beat
 
 
 def _drain(q: queue.Queue) -> list:
@@ -35,8 +36,8 @@ def _wait_until(pred, timeout: float, interval: float = 0.05) -> bool:
 
 @pytest.mark.platforms("linux")
 def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypatch):
-    monkeypatch.setattr(pr, "HEARTBEAT_MIN_SECONDS", 1)
-    monkeypatch.setattr(pr, "HEARTBEAT_TICK_SECONDS", 0.1)
+    monkeypatch.setattr(pr_beat, "HEARTBEAT_MIN_SECONDS", 1)
+    monkeypatch.setattr(pr_beat, "HEARTBEAT_TICK_SECONDS", 0.1)
     registry = ProcessRegistry()
     session = registry.spawn_local("echo first; sleep 2.5; echo second; sleep 2.5", cwd=str(tmp_path))
     session.notify_on_complete = True
@@ -118,8 +119,8 @@ def test_schema_minimum_heartbeat_is_disabled_for_foreground(monkeypatch):
 def test_first_heartbeat_carries_output_produced_before_arming(tmp_path, monkeypatch):
     """The terminal tool arms the heartbeat after its spawn bookkeeping; whatever the process
     printed in that gap belongs to the first heartbeat, not to nobody (CI: 'first' vanished)."""
-    monkeypatch.setattr(pr, "HEARTBEAT_MIN_SECONDS", 1)
-    monkeypatch.setattr(pr, "HEARTBEAT_TICK_SECONDS", 0.1)
+    monkeypatch.setattr(pr_beat, "HEARTBEAT_MIN_SECONDS", 1)
+    monkeypatch.setattr(pr_beat, "HEARTBEAT_TICK_SECONDS", 0.1)
     registry = ProcessRegistry()
     session = registry.spawn_local("echo first; sleep 3", cwd=str(tmp_path))
     session.notify_on_complete = True

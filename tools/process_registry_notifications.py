@@ -561,11 +561,15 @@ def format_process_notification(evt: dict) -> str | None:
         _attribution = f"Handed off to you by a subagent before it finished. Purpose: {evt['handoff_note']}"
     attribution = f"{_attribution}\n" if _attribution else ""
     if evt_type == "heartbeat":
+        _interval = evt.get("interval", "?")
+        _cadence = (f"next in {_interval}s whether or not there is new output"
+                    if evt.get("always") else f"next in {_interval}s when there is new output")
         return (
             f"[Background process {_sid} heartbeat #{evt.get('seq', '?')} — still running after "
-            f"{_format_age(float(evt.get('elapsed') or 0))} (next in {evt.get('interval', '?')}s when there "
-            f"is new output; you will also be told when it exits).\n"
-            f"{attribution}Command: {_cmd}\nOutput since last heartbeat:\n{heartbeat_output_text(evt)}]")
+            f"{_format_age(float(evt.get('elapsed') or 0))} ({_cadence}; you will also be told when it "
+            f"exits).\n"
+            f"{attribution}Command: {_cmd}\nOutput since last heartbeat:\n"
+            f"{heartbeat_output_text(evt) or '(nothing new)'}]")
     if evt_type == "watch_match":
         _sup = evt.get("suppressed", 0)
         return (

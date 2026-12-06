@@ -1247,6 +1247,10 @@ class _ExecPlan:
     # Set when a foreground `cmd &` (the trailing `&` its only backgrounding) is run as
     # terminal(command="cmd", background=true) instead of being refused: the command to run.
     auto_background_command: Optional[str] = None
+    # True when the caller passed no `timeout`, so the wait about to elapse is the configured
+    # default: the caller expressed no bound, and a command outliving it hands itself to the
+    # background instead of being killed. An explicit `timeout` keeps today's kill semantics.
+    implicit_timeout: bool = False
 
 
 _PROMOTED_NOTE = (
@@ -1345,6 +1349,7 @@ def _plan_execution(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
+        implicit_timeout=not background and timeout is None,
     )
 
 
@@ -1420,6 +1425,19 @@ def _yield_kwargs(command: str, **ctx) -> dict:
     return {"yield_handler": handler} if handler is not None else {}
 
 
+def _deadline_kwargs(command: str, plan: "_ExecPlan", **ctx) -> dict:
+    """``env.execute`` kwargs enabling the handoff at an elapsed DEFAULT wait (local only).
+
+    Empty for an explicit ``timeout``: a bounded wait is killed and reported, because there the
+    caller did express a bound.
+    """
+    if not plan.implicit_timeout:
+        return {}
+    from tools.terminal_tool_background import foreground_deadline_handler
+    handler = foreground_deadline_handler(command=command, wait=plan.effective_timeout, **ctx)
+    return {"timeout_handler": handler} if handler is not None else {}
+
+
 def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str, cwd_key: str,
@@ -1441,6 +1459,7 @@ def _run_foreground(
         from tools.interrupt import clear_current_thread_interrupt
         clear_current_thread_interrupt()
 
+    result: dict = {}
     for retry_count in range(max_retries + 1):
         try:
             command_cwd = _resolve_command_cwd(
@@ -1458,6 +1477,8 @@ def _run_foreground(
                 allow_cwd_fallback=not workdir,
                 **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
                                 task_id=task_id, session_key=session_key),
+                **_deadline_kwargs(command, plan, env_type=env_type, cwd=command_cwd,
+                                   effective_task_id=eff, task_id=task_id, session_key=session_key),
             )
             break
         except Exception as e:
@@ -1481,6 +1502,18 @@ def _run_foreground(
             "output": result.get("output", ""), "exit_code": None, "error": None,
             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
             "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
+            **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
+        }, ensure_ascii=False)
+    if result.get("handoff_session_id"):  # outlived the DEFAULT wait: tracked, not killed
+        from tools.terminal_hints import handoff_note
+        interval = int(result.get("handoff_interval") or 0)
+        notifying = bool(result.get("notify_on_complete"))
+        return json.dumps({
+            "output": result.get("output", ""), "exit_code": None, "error": None,
+            "status": "handed_off_to_background", "session_id": result["handoff_session_id"],
+            "pid": result.get("pid"), "interval": interval, "notify_on_complete": notifying,
+            "note": handoff_note(session_id=result["handoff_session_id"], command=command,
+                                 wait=effective_timeout, interval=interval, notifying=notifying),
             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
         }, ensure_ascii=False)
     if metered:
@@ -1592,6 +1625,10 @@ def terminal_tool(
     ``force`` (internal, not in the model schema) skips the dangerous-command
     check after the user confirmed. ``workdir`` is per-command and never
     recorded as the session cwd. ``pty`` applies to the local backend only.
+    No ``timeout`` means no bound was asked for: a foreground command that outlives the
+    configured default is handed to the background still running (the result names how to
+    kill it, how to wait for it and the notice interval); an explicit ``timeout`` is a bound,
+    and at it the command is killed and reported as timed out.
     ``notify_on_complete`` and ``watch_patterns`` are mutually exclusive
     background-only flags: on conflict watch_patterns is dropped. watch_patterns
     is hard rate-limited (1 notification / 15s / process) and auto-disabled
@@ -1738,7 +1775,7 @@ TERMINAL_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it). Omitted means no bound: when the default wait runs out the still-running command hands itself to the background and the result names kill, wait and the notice interval. An explicit value IS a bound — at it the command is killed and reported as timed out.",
                 "minimum": 1
             },
             "workdir": {

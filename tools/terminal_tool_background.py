@@ -296,3 +296,38 @@ def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:
     _stamp_gateway_routing(session, get_session_env)
     if session.watcher_platform:
         _register_completion_watcher(process_registry, session, session_key)
+
+
+def foreground_deadline_handler(
+    *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,
+    task_id: Optional[str], session_key: str, wait: int,
+):
+    """Build the ``timeout_handler`` for a foreground command that outlives its default wait.
+
+    Same handoff the yield path makes, fired at the deadline instead of at a user message: the
+    live Popen joins the process registry, so ``wait``/``kill``/the completion notice all work,
+    and the notices are armed at the wait the command was given (one number, no new knob).
+    Local backend only, for the same reason: a sandbox process has no host Popen to adopt.
+    """
+    if env_type != "local":
+        return None
+
+    def _handler(proc, output_so_far: str) -> dict:
+        from tools.process_registry import process_registry
+        session = process_registry.adopt_local(
+            proc, command=command, cwd=cwd, task_id=effective_task_id,
+            owner_task_id=task_id or effective_task_id, session_key=session_key,
+            output_so_far=output_so_far)
+        _stamp_routing_if_gateway(process_registry, session, session_key)
+        # The notices ride the completion notice's delivery path, so they are armed only where
+        # that path reaches the owner; otherwise the handoff note says to poll instead.
+        interval = (process_registry.arm_heartbeat(session, wait, always=True)
+                    if session.notify_on_complete else 0)
+        logger.info("foreground command outlived its %ss wait; handed to background as %s "
+                    "(pid %s, notice every %ss)", wait, session.id, session.pid, interval)
+        return {
+            "output": output_so_far, "returncode": None,
+            "handoff_session_id": session.id, "pid": session.pid,
+            "handoff_interval": interval, "notify_on_complete": bool(session.notify_on_complete),
+        }
+    return _handler

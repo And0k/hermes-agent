@@ -1331,11 +1331,18 @@ class LocalEnvironment(BaseEnvironment):
         command returned, what it left running in the background (`server &`) is not ours to kill,
         exactly as on a graceful exit. A command that yielded to background took the group with it
         (``ProcessRegistry.adopt_local`` clears ``_hermes_owned_pgid``). The secret hand-off reader
-        is joined first, so the next command sees what this one exported."""
+        is joined first, so the next command sees what this one exported — except for a process
+        handed over alive, where there is no "next command" here and the reader belongs to the
+        registry; waiting on it would stall the handoff for up to 2 s and let the foreground
+        deadline backstop kill the process we just adopted."""
+        result = None
         try:
-            return super()._wait_for_process(proc, *args, **kwargs)
+            result = super()._wait_for_process(proc, *args, **kwargs)
+            return result
         finally:
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+            handed_off = bool(result and (result.get("yielded_session_id")
+                                          or result.get("handoff_session_id")))
+            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None and not handed_off:
                 reader.join(timeout=2)
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                 proc._hermes_owned_pgid = None
