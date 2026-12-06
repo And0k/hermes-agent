@@ -76,34 +76,41 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
 # cover per-command. Checked after output patterns.
 _EXIT_CODE_HINTS: dict[int, str] = {
     126: "Exit 126: the file was found but is not executable — `chmod +x` it or invoke it via its interpreter (e.g. `bash script.sh`).",
-    124: "Exit 124: the command hit its timeout. Raise timeout=, omit it (a command that outlives the "
-         "default wait hands itself to the background instead), or run it with background=true and "
-         "notify_on_complete=true.",
+    124: "Exit 124: the command hit its timeout. Raise timeout=, run it with background=true and "
+         "notify_on_complete=true, or on the local backend omit timeout= (a command outliving the "
+         "default wait then hands itself to the background instead of being killed).",
 }
 
 
 def handoff_note(*, session_id: str, command: str, wait: int, interval: int,
-                 notifying: bool = True) -> str:
+                 notifying: bool = True, child: bool = False) -> str:
     """The one wording for a foreground command that outlived its wait and handed itself over.
 
     It names the three things the caller needs and nothing else: how to kill it (session id and
     the command), how to keep waiting for it, and the interval the notices follow. ``notifying``
     False means this session cannot receive a notice or a completion (a one-shot runner, a
-    sandbox-less HTTP call): then polling IS the wait.
+    stateless HTTP call): then polling IS the wait. ``child`` says the caller is a subagent, whose
+    processes are killed at its teardown and whose notices never reach the parent.
     """
     head = " ".join((command or "").split())[:120] or "(the command)"
     lines = [
         f"This command outlived the {wait}s wait it was started with and was handed to the "
         f"background as {session_id} (`{head}`) — still running, NOT killed, do NOT re-run it.",
         f"Kill it: process_manage(action='kill', session_id='{session_id}').",
-        f"Keep waiting for it: process_manage(action='wait', session_id='{session_id}') blocks "
-        "until it exits and returns the final output; the completion line arrives by itself when "
-        "it does.",
+        f"Keep waiting for it: process_manage(action='wait', session_id='{session_id}') blocks up "
+        "to the configured wait, then returns what it has — status 'timeout' with the process "
+        "still running means repeat the wait."
+        + (" The completion line also arrives by itself when it exits." if notifying else ""),
     ]
     if notifying:
         lines.append(
             f"Progress arrives as one notice every {interval}s for as long as it runs, carrying "
             "the output since the previous one — polling is not how you learn that.")
+    elif child:
+        lines.append(
+            "You are a subagent: this process's notice will not reach your parent and it is killed "
+            "when you finish. Before you finish, wait for it, kill it, or hand it to your parent "
+            f"with process_manage(action='handoff', session_id='{session_id}', data='<purpose>').")
     else:
         lines.append(
             "This session cannot receive notices or a completion, so poll it with "

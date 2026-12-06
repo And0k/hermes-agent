@@ -110,10 +110,17 @@ class TestHandoffNote:
     def test_polling_is_named_as_the_wait_only_where_no_notice_can_arrive(self):
         notifying = handoff_note(session_id="proc_abc", command="pytest -q",
                                  wait=300, interval=300)
-        assert "polling is not how" in notifying
+        assert "polling is not how" in notifying and "completion line also arrives" in notifying
         isolated = handoff_note(session_id="proc_abc", command="pytest -q",
                                 wait=300, interval=0, notifying=False)
         assert "action='poll'" in isolated and "every 0s" not in isolated
+        assert "completion line" not in isolated  # it cannot promise what will never arrive
+
+    def test_a_subagent_is_told_to_hand_it_over_before_it_finishes(self):
+        note = handoff_note(session_id="proc_z", command="make", wait=180, interval=0,
+                            notifying=False, child=True)
+        assert "action='handoff'" in note and "will not reach your parent" in note
+        assert "poll" not in note  # polling is not the child's remedy; waiting or handing over is
 
     def test_a_multiline_command_is_collapsed_to_one_line(self):
         note = handoff_note(session_id="proc_x", command="pytest -q\n   --maxfail=1",

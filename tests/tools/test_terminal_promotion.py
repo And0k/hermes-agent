@@ -117,6 +117,16 @@ def test_only_an_implicit_timeout_enables_the_handoff(tmp_path):
     assert background.implicit_timeout is False
 
 
+def test_a_trailing_amp_call_never_reaches_the_handoff(tmp_path):
+    """A lone trailing `&` is already diverted to a background spawn, so no default wait elapses."""
+    with patch("tools.terminal_tool._get_env_config",
+               return_value=_env_config(tmp_path, timeout=180)):
+        plan = _plan_execution("sleep 5 &", task_id=None, timeout=None,
+                               background=False, _host_local=False)
+    assert plan.auto_background_command is not None
+    assert plan.implicit_timeout is False
+
+
 def test_a_sandbox_backend_keeps_the_kill(tmp_path):
     """No host Popen to adopt in a sandbox: the deadline handoff is not offered there."""
     assert foreground_deadline_handler(

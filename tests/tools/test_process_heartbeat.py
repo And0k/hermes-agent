@@ -172,3 +172,13 @@ def test_a_cut_tick_carries_its_omitted_count_as_a_field_and_the_marker_is_rende
     # Job text that looks like a marker is output, never a count.
     literal = "...(10 earlier characters omitted)\n"
     assert heartbeat_output_tail(literal) == (literal, 0)
+
+
+def test_a_quiet_handoff_notice_does_not_claim_output():
+    """The receipt a surface paints for a handed-off command's quiet interval is a liveness line."""
+    from tools.process_registry_notifications import heartbeat_display_text
+    quiet = {"type": "heartbeat", "session_id": "proc_1", "command": "make", "elapsed": 180,
+             "interval": 180, "always": True, "output": ""}
+    assert "still running" in heartbeat_display_text(quiet)
+    assert "output" not in heartbeat_display_text(quiet).lower()
+    assert "still running" not in heartbeat_display_text({**quiet, "always": False, "output": "x"})

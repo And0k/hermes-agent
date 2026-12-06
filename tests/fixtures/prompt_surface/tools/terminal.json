@@ -42,7 +42,7 @@
         "type": "boolean"
       },
       "timeout": {
-        "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it). Omitted means no bound: when the default wait runs out the still-running command hands itself to the background and the result names kill, wait and the notice interval. An explicit value IS a bound — at it the command is killed and reported as timed out.",
+        "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it). Omitted means no bound: on the local backend a command outliving the default wait hands itself to the background (the result names kill, wait and the notice interval); any other backend still kills it at the default. An explicit value IS a bound — at it the command is killed and reported as timed out.",
         "minimum": 1,
         "type": "integer"
       },

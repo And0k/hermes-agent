@@ -1349,7 +1349,7 @@ def _plan_execution(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
-        implicit_timeout=not background and timeout is None,
+        implicit_timeout=not background and timeout is None and auto_bg is None,
     )
 
 
@@ -1513,7 +1513,8 @@ def _run_foreground(
             "status": "handed_off_to_background", "session_id": result["handoff_session_id"],
             "pid": result.get("pid"), "interval": interval, "notify_on_complete": notifying,
             "note": handoff_note(session_id=result["handoff_session_id"], command=command,
-                                 wait=effective_timeout, interval=interval, notifying=notifying),
+                                 wait=effective_timeout, interval=interval, notifying=notifying,
+                                 child=bool(result.get("handoff_child"))),
             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
         }, ensure_ascii=False)
     if metered:
@@ -1625,10 +1626,11 @@ def terminal_tool(
     ``force`` (internal, not in the model schema) skips the dangerous-command
     check after the user confirmed. ``workdir`` is per-command and never
     recorded as the session cwd. ``pty`` applies to the local backend only.
-    No ``timeout`` means no bound was asked for: a foreground command that outlives the
-    configured default is handed to the background still running (the result names how to
-    kill it, how to wait for it and the notice interval); an explicit ``timeout`` is a bound,
-    and at it the command is killed and reported as timed out.
+    No ``timeout`` means no bound was asked for: on the local backend a foreground command that
+    outlives the configured default is handed to the background still running (the result names
+    how to kill it, how to wait for it and the notice interval); any other backend still kills it
+    at the default. An explicit ``timeout`` is a bound, and at it the command is killed and
+    reported as timed out.
     ``notify_on_complete`` and ``watch_patterns`` are mutually exclusive
     background-only flags: on conflict watch_patterns is dropped. watch_patterns
     is hard rate-limited (1 notification / 15s / process) and auto-disabled
@@ -1775,7 +1777,7 @@ TERMINAL_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it). Omitted means no bound: when the default wait runs out the still-running command hands itself to the background and the result names kill, wait and the notice interval. An explicit value IS a bound — at it the command is killed and reported as timed out.",
+                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it). Omitted means no bound: on the local backend a command outliving the default wait hands itself to the background (the result names kill, wait and the notice interval); any other backend still kills it at the default. An explicit value IS a bound — at it the command is killed and reported as timed out.",
                 "minimum": 1
             },
             "workdir": {

@@ -319,8 +319,15 @@ def foreground_deadline_handler(
             owner_task_id=task_id or effective_task_id, session_key=session_key,
             output_so_far=output_so_far)
         _stamp_routing_if_gateway(process_registry, session, session_key)
+        from agent.delegation_context import is_delegated_child_context
+        child = is_delegated_child_context()
+        if child:
+            # A subagent's processes are killed at its teardown and their notices are suppressed
+            # in the parent, so promising a notice would lie: keep the session (the work is
+            # trackable inside the turn) and let the note say how to hand it over.
+            session.notify_on_complete = False
         # The notices ride the completion notice's delivery path, so they are armed only where
-        # that path reaches the owner; otherwise the handoff note says to poll instead.
+        # that path reaches the owner; otherwise the handoff note says how to follow the job.
         interval = (process_registry.arm_heartbeat(session, wait, always=True)
                     if session.notify_on_complete else 0)
         logger.info("foreground command outlived its %ss wait; handed to background as %s "
@@ -328,6 +335,7 @@ def foreground_deadline_handler(
         return {
             "output": output_so_far, "returncode": None,
             "handoff_session_id": session.id, "pid": session.pid,
-            "handoff_interval": interval, "notify_on_complete": bool(session.notify_on_complete),
+            "handoff_interval": interval, "handoff_child": child,
+            "notify_on_complete": bool(session.notify_on_complete),
         }
     return _handler

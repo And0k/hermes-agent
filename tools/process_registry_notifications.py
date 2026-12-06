@@ -487,10 +487,13 @@ def heartbeat_output_text(evt: dict) -> str:
 
 
 def heartbeat_display_text(evt: dict) -> str:
-    """One-line CLI receipt for a heartbeat wake; the row itself is hidden (``HEARTBEAT_DISPLAY_KIND``)."""
+    """One-line CLI receipt for a heartbeat wake; the row itself is hidden (``HEARTBEAT_DISPLAY_KIND``).
+    A quiet interval of a handed-off command carries no output, so it must not claim any."""
     cmd = _short_command(evt.get("command"))
     age = _format_age(float(evt.get("elapsed") or 0))
-    return f"Background Process Output after {age}: {cmd}" if cmd else f"Background Process Output after {age}"
+    what = "Background process still running" if evt.get("always") and not evt.get("output") \
+        else "Background Process Output"
+    return f"{what} after {age}: {cmd}" if cmd else f"{what} after {age}"
 
 
 class TimelineNotification(str):
