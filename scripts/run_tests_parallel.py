@@ -51,6 +51,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,15 +69,93 @@ from scripts.run_tests_launch import start_pytest
 
 
 def _sweep_killed_run_roots(root: str) -> None:
-    """Remove per-file temp roots older runs left behind. Each attempt deletes its own root
-    in ``finally``, but a runner that is SIGKILLed (a tool timeout, a stray pkill) never gets
-    there and leaks one root per in-flight worker; nothing else looks at this directory, so
-    983 of them (3.4 GB) accumulated on one host in three days. Idle for a day = dead."""
+    """Remove per-file temp roots older runs left behind, where ``/proc`` cannot name a holder.
+
+    Each attempt deletes its own root in ``finally``, but a runner that is SIGKILLed (a tool
+    timeout, a stray pkill) never gets there and leaks one root per in-flight worker; nothing else
+    looks at this directory, so 983 of them (3.4 GB) accumulated on one host in three days. This is
+    the fallback for a host with no ``/proc`` (Windows, macOS); on Linux
+    :func:`_sweep_unheld_run_roots` decides from the holder instead of from age."""
     try:
         from hermes_constants_scratch import prune_idle_entries
     except ImportError:  # runner invoked from outside the repo root
         return
     prune_idle_entries(Path(root), 24, frozenset())
+
+
+def _environ_path_holders(path: str) -> list[int]:
+    """PIDs (never this one) whose environment carries *path* or something inside it.
+
+    Every descendant of a run carries the run's temp root in its environment
+    (``PYTEST_DEBUG_TEMPROOT``/``TMPDIR``, or a ``HOME``/``HERMES_HOME`` a fixture made under it),
+    so one environment scan names exactly that run's processes and nothing else. Linux-only
+    (``/proc``); elsewhere the list is empty and callers decide on age.
+    """
+    if not os.path.isdir("/proc"):
+        return []
+    root = os.fsencode(path)
+    me = os.getpid()
+    holders: list[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as fh:
+                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
+        except OSError:
+            continue
+        if any(v == root or v.startswith(root + b"/") for v in values):
+            holders.append(int(entry))
+    return holders
+
+
+# A run root minted a moment ago that no process names yet belongs to a run that is still
+# starting: ``mkdtemp`` and the child's spawn are two steps, and a sibling runner can be between
+# them. Nothing older than this is in flight, so the grace costs a run one start, not one tree.
+_RUN_ROOT_GRACE_SECONDS = 600.0
+
+
+def _sweep_unheld_run_roots(root: str, *, grace_seconds: float = _RUN_ROOT_GRACE_SECONDS,
+                            holders: Callable[[str], list[int]] = _environ_path_holders) -> list[str]:
+    """Remove the per-run roots under *root* that no live process holds any more.
+
+    A runner that was killed leaves its run roots and everything the attempt spawned inside them:
+    a fixture ``gateway run`` held a ``/var/tmp`` home for three days after its pytest died, and
+    that holder kept the tree's 9.8 MB alive ever after. Age is not the evidence — the holder names
+    the root in its environment — so a root is debris exactly when no process does.
+    """
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    now = time.time()
+    removed: list[str] = []
+    for name in names:
+        entry = os.path.join(root, name)
+        try:
+            stamp = os.lstat(entry)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(stamp.st_mode) or now - stamp.st_mtime < grace_seconds:
+            continue
+        if holders(entry):
+            continue
+        _rmtree_force(entry)
+        removed.append(entry)
+    return removed
+
+
+def _collect_killed_run_roots(scratch_root: str) -> None:
+    """Reap the run roots a killed runner left, before this run mints its own.
+
+    On Linux the holder decides (see :func:`_sweep_unheld_run_roots`); a host without ``/proc``
+    falls back to age."""
+    if not os.path.isdir("/proc"):
+        _sweep_killed_run_roots(scratch_root)
+        return
+    swept = _sweep_unheld_run_roots(scratch_root)
+    if swept:
+        print(f"Swept {len(swept)} leftover test root(s) from a run that was killed", flush=True)
 
 
 def _rmtree_force(path: str) -> None:
@@ -501,20 +580,11 @@ def _kill_detached_leftovers(temproot: str) -> None:
     made under it), so it names exactly this attempt's processes and nothing else.
     Linux-only (``/proc``); elsewhere the process-group kill is all there is.
     """
-    if not os.path.isdir("/proc"):
-        return
     import signal as _signal
 
-    root = os.fsencode(temproot)
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == os.getpid():
-            continue
+    for pid in _environ_path_holders(temproot):
         try:
-            with open(f"/proc/{entry}/environ", "rb") as fh:
-                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
-            if not any(v == root or v.startswith(root + b"/") for v in values):
-                continue
-            os.kill(int(entry), _signal.SIGKILL)  # windows-footgun: ok — /proc exists only on Linux
+            os.kill(pid, _signal.SIGKILL)  # windows-footgun: ok — /proc exists only on Linux
         except OSError:
             continue
 
@@ -1649,7 +1719,7 @@ def main() -> int:
 
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    _sweep_killed_run_roots(_runner_scratch_root())
+    _collect_killed_run_roots(_runner_scratch_root())
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get

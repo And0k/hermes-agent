@@ -1035,3 +1035,63 @@ def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> No
     # Uncached a gets the 2.0s default estimate, between d and b.
     assert rtp._longest_first(files, cache, root) == [c, d, a, b]
     assert rtp._longest_first(files, {}, root) == files
+
+
+@pytest.mark.platforms("linux")  # the holder scan reads /proc/*/environ
+def test_debris_sweep_removes_a_run_root_no_process_holds(tmp_path: Path) -> None:
+    """A killed runner's per-run root carries no holder: the next start removes it.
+
+    The attempt deletes its own root in ``finally``; a runner killed by a tool timeout never gets
+    there, and the tree it leaves holds whatever the attempt had spawned (a ``HERMES_HOME`` under
+    it, a live ``gateway run`` on that home).
+    """
+    rtp = _load_runner("rtp_debris_unheld")
+    scratch = tmp_path / "scratch"
+    stale = scratch / "r-killed"
+    home = stale / "pytest-of-andrey" / "state"
+    home.mkdir(parents=True)
+    (home / "processes.json").write_text("[]", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(stale, (old, old))
+
+    removed = rtp._sweep_unheld_run_roots(str(scratch))
+
+    assert removed == [str(stale)]
+    assert not stale.exists()
+
+
+@pytest.mark.platforms("linux")  # the holder scan reads /proc/*/environ
+def test_debris_sweep_keeps_a_run_root_a_live_process_holds(tmp_path: Path) -> None:
+    """Same path shape, a live holder: the tree is kept while the process names it in its env."""
+    rtp = _load_runner("rtp_debris_held")
+    scratch = tmp_path / "scratch"
+    held = scratch / "r-live"
+    home = held / "pytest-of-andrey" / "state"
+    home.mkdir(parents=True)
+    old = time.time() - 3600
+    os.utime(held, (old, old))
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env={**os.environ, "HERMES_HOME": str(home)},
+    )
+    try:
+        assert rtp._sweep_unheld_run_roots(str(scratch)) == []
+        assert home.is_dir(), "a live process still works inside this tree"
+    finally:
+        holder.kill()
+        holder.wait()
+
+    assert rtp._sweep_unheld_run_roots(str(scratch)) == [str(held)]
+    assert not held.exists()
+
+
+@pytest.mark.platforms("linux")  # the holder scan reads /proc/*/environ
+def test_debris_sweep_leaves_a_root_a_sibling_run_is_still_starting(tmp_path: Path) -> None:
+    """``mkdtemp`` and the child's spawn are two steps: a root minted a moment ago is in flight."""
+    rtp = _load_runner("rtp_debris_grace")
+    scratch = tmp_path / "scratch"
+    fresh = scratch / "r-starting"
+    fresh.mkdir(parents=True)
+
+    assert rtp._sweep_unheld_run_roots(str(scratch)) == []
+    assert fresh.is_dir(), "a concurrent run of the suite keeps its root for its first 10 minutes"
