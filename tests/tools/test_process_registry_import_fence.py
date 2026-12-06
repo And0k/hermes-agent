@@ -51,6 +51,10 @@ async def test_gateway_startup_restores_pending_delegation_completions(tmp_path,
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
     monkeypatch.setattr("agent.shell_hooks.register_from_config", lambda *a, **k: None)
     monkeypatch.setattr(process_registry, "recover_from_checkpoint", lambda: 0)
+    # The orphan-scope sweep reads the developer's real user manager; this test is about the
+    # delegation completions the startup restores, not about the host's worker scopes.
+    monkeypatch.setattr("tools.process_registry_scope_sweep.sweep_orphan_scopes",
+                       lambda *a, **k: [])
     event = {"type": "async_delegation", "delegation_id": "d-owner", "session_key": "OLD", "origin_ui_session_id": "",
              "goal": "g", "status": "success", "summary": "S", "api_calls": 1, "duration_seconds": 1.0,
              "dispatched_at": time.time() - 2, "completed_at": time.time() - 1}

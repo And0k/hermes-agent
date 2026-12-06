@@ -238,6 +238,15 @@ CLI and non-notifying processes, and preserves the producer's profile context in
 reader threads. Receipt redaction is forced independently of live-output opt-out;
 retention is bounded by age and count.
 
+On Linux a background worker can run in its own transient cgroup
+(`systemd-run --user --scope`, unit `hermes-worker-proc_<id>.scope`), and the registry record is
+the only index of which scope is whose. A run that is killed leaves the record behind with the
+cgroup still populated, so the gateway's start collects it:
+`tools/process_registry_scope_sweep.py::sweep_orphan_scopes` reads the user manager's worker units
+in one `systemctl --user list-units` call and stops only a unit no live record claims — the
+record's pid, or a process inside whose own `HERMES_HOME/processes.json` names it. Same name shape,
+different record: a scope whose record is alive is left alone.
+
 ## Concurrency
 
 Tool calls may execute sequentially or concurrently depending on the tool mix and interaction requirements.

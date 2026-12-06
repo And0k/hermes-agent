@@ -1191,6 +1191,16 @@ class GatewayStartupMixin:
             recovered += self._recover_secondary_process_checkpoints(process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
+        # A worker scope outlives the run that opened it when that run is killed: its record is
+        # gone, so nothing else can find the cgroup. The sweep reads the user manager's worker
+        # units once and stops only what no live record claims (tools/process_registry_scope_sweep).
+        with _log_suppressed(logging.WARNING, "Orphan worker-scope sweep: %s"):
+            from tools.process_registry import process_registry as _registry
+            from tools.process_registry_scope_sweep import sweep_orphan_scopes
+            collected_scopes = sweep_orphan_scopes(_registry)
+            if collected_scopes:
+                logger.info("Collected %d orphaned worker scope(s) from a killed run",
+                            len(collected_scopes))
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
