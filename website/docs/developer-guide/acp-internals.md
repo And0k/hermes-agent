@@ -109,11 +109,12 @@ while a message written once survives the process.
 - The thread is the process's `T3CODE_THREAD_ID`, which T3 Code sets when it
   launches the ACP agent for a thread. An editor that names no thread has no
   door target and keeps the reply as the only carrier.
-- Transports, in this order: the loopback HTTP endpoint `acp.answer_door.url`,
-  then the stdio command `acp.answer_door.command`, both inside
-  `acp.answer_door.timeout_s` (default 3 seconds). Nothing in the adapter
-  retries in a loop: the outbox owns retries, and the adapter's two outcomes
-  are delivered or fall back.
+- Transports, in this order: the loopback HTTP endpoint `acp.answer_door.url`
+  (default `http://127.0.0.1:8788/mcp`, the warden's own `mcp --http` port),
+  then the stdio command `acp.answer_door.command`
+  (`hermes-audit-warden mcp`), both inside `acp.answer_door.timeout_s` (default
+  3 seconds). Nothing in the adapter retries in a loop: the outbox owns
+  retries, and the adapter's two outcomes are delivered or fall back.
 - A delivered answer is the message and not the reply: the ACP reply carries no
   second copy of the text. A refused door — not running, grant refused, outbox
   full, a transport error, a deadline — falls back to the reply exactly as

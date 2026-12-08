@@ -28,10 +28,13 @@ logger = logging.getLogger(__name__)
 # T3 Code launches one ACP agent process per thread and names that thread in the process
 # environment; this is the only thread identity the adapter has (the ACP handshake carries none).
 THREAD_ENV = "T3CODE_THREAD_ID"
-# The door's loopback face, as the plan names it: `hermes-audit-warden mcp` on the default host port.
-DEFAULT_URL = "http://127.0.0.1:8726/mcp"
-# The door's second transport, tried when the endpoint does not answer. The outbox lives behind
-# both faces, so a message is never written twice by a transport switch (its `clientRequestId`).
+# The door's loopback face: `hermes-audit-warden mcp --http` serves on 127.0.0.1:8788 by default
+# (`warden_mcp.MCP_PORT`, overridable with HERMES_AUDIT_WARDEN_MCP_PORT), so the address here is
+# that same default rather than a private guess.
+DEFAULT_URL = "http://127.0.0.1:8788/mcp"
+# The door's second transport, tried when the endpoint does not answer: `hermes-audit-warden mcp`
+# speaks MCP over stdio. The outbox lives behind both faces, so a transport switch never writes the
+# message twice (its `clientRequestId`).
 DEFAULT_COMMAND = ("hermes-audit-warden", "mcp")
 # One call, bounded: the reply is the fallback and the reader is waiting for it.
 DEFAULT_TIMEOUT_S = 3.0
