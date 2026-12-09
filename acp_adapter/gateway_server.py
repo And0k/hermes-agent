@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 import logging
 import os
@@ -64,6 +64,23 @@ def _tools_changed_notice(payload):
     """The owner re-froze this session's editor MCP tools (a changed config or changed schemas)."""
     servers = ", ".join(payload.get("mcp_servers") or []) or "none"
     return f"Editor MCP tools changed (servers: {servers}); the new tool list applies from the next turn.\n"
+
+
+def _open_failure(session_id, step, exc):
+    """Record the step an open died on, once, with the gateway's own reason; the caller re-raises it.
+
+    The editor records only ``resume_failed`` for the thread (measured 2026-12-07:
+    ``ProviderAdapterResumeThreadError`` with no adapter line in ``agent.log``), which left the cause
+    unreadable and every explanation of it unfalsifiable."""
+    logger.warning("ACP open of %s failed at %s: %s", session_id, step, exc)
+    return exc
+
+
+def _deferred_rebind_text(editor):
+    """The editor's changed server list waits for the running turn: the stored binding is in force."""
+    servers = ", ".join(server.get("name") or "unnamed" for server in editor.get("mcp_servers") or []) or "none"
+    return (f"Editor MCP servers changed (servers: {servers}); this session keeps the tool list it "
+            "already holds until its next idle, and no server list was rebound.")
 
 
 class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
@@ -133,6 +150,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # from ``acp.answer_door`` on first use.
         self._answer_door = None
         self._background = set()
+        # Session -> the editor MCP list a running turn would not let the open rebind; the open
+        # answers with the stored binding and ``_flush_editor_mcp`` applies the list at the next idle.
+        self._pending_editor_mcp = {}
+        # Sessions whose open (create, load, resume, fork) has not replied yet: the editor cannot
+        # answer an agent→client request before it, so no such request may ride it (``_opening``).
+        self._opening_sessions = set()
 
     def on_connect(self, conn):
         self._conn = conn
@@ -279,6 +302,42 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             self._failure = None
             self._changed.notify_all()
 
+    @asynccontextmanager
+    async def _opening(self, session_id):
+        """The window in which this session's open owns the editor.
+
+        Until the open answers with the session, the editor has nowhere to hang an agent→client
+        request: T3's ``session/request_permission`` handler throws, and that refusal fails the whole
+        open (measured 2026-12-06: three identical ``load`` → ``set_config_option`` failures, then a
+        thread that could not be opened again). ``_model_confirmer`` answers "not now" in here."""
+        self._opening_sessions.add(session_id)
+        try:
+            yield
+        finally:
+            self._opening_sessions.discard(session_id)
+
+    def _after_reply(self, editor_id, text):
+        """Say ``text`` once the reply being built has gone out.
+
+        A session update sent from inside an open reaches an editor that does not hold the session
+        yet; the refusal it answers for is owed after the reply, as ``_after_attach`` schedules its
+        notices."""
+        conn = self._conn
+        if conn is None:
+            return
+
+        async def say():
+            await asyncio.sleep(0)  # after the reply: the editor routes updates by a known id
+            try:
+                await conn.session_update(session_id=editor_id, update=acp.update_agent_message_text(text + "\n"))
+            except Exception:
+                # Boundary: a detached editor owes nothing; the refusal was already the reply's value.
+                logger.debug("ACP deferred notice for %s not delivered", editor_id, exc_info=True)
+
+        task = asyncio.get_running_loop().create_task(say())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
     async def new_session(self, cwd, mcp_servers=None, **kwargs):
         client = await self._client()
         descriptor = await client.rpc("runtime.describe")
@@ -296,13 +355,15 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             editor={"mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers or []],
                     "edit_approval_policy": "ask"}, **flags)
         session_id = snapshot["session_id"]
-        await self._adopt(session_id, snapshot)
-        if mcp_servers:
-            self._editor_mcp[session_id] = {
-                "mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers]}
-        info = snapshot.get("info") or await client.rpc("session.info", session_id=session_id)
-        await self._request_live_reasoning(client, session_id)
-        return NewSessionResponse(session_id=session_id, **await self._session_fields(session_id, info, session_id))
+        async with self._opening(session_id):
+            await self._adopt(session_id, snapshot)
+            if mcp_servers:
+                self._editor_mcp[session_id] = {
+                    "mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers]}
+            info = snapshot.get("info") or await client.rpc("session.info", session_id=session_id)
+            await self._request_live_reasoning(client, session_id)
+            return NewSessionResponse(session_id=session_id,
+                                      **await self._session_fields(session_id, info, session_id))
 
     def _editor_id(self, session_id):
         return next((held for held, sid in self._aliases.items() if sid == session_id), session_id)
@@ -359,15 +420,25 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     async def _resume(self, cwd, held_id, mcp_servers):
         client = await self._client()
         from acp_adapter.catalog import logical_session_id
-        from hermes_cli.gateway_client import GatewayRPCError
         session_id = await asyncio.to_thread(logical_session_id, self._home, held_id)
         # The latest load names the id this editor addresses the conversation by.
         self._aliases = {held: sid for held, sid in self._aliases.items() if sid != session_id}
         if session_id != held_id:
             self._aliases[held_id] = session_id
-        info = await self._attach_info(client, session_id)
+        async with self._opening(session_id):
+            return await self._attached(client, session_id, held_id, cwd, mcp_servers)
+
+    async def _attached(self, client, session_id, held_id, cwd, mcp_servers):
+        """The open's body: attach, bind the editor's servers, replay the transcript, answer."""
+        try:
+            info = await self._attach_info(client, session_id)
+        except GatewayClientError as exc:
+            raise _open_failure(session_id, "session.info", exc)
         if self._moved(info, cwd):
-            info = await self._move_workspace(client, session_id, cwd)
+            try:
+                info = await self._move_workspace(client, session_id, cwd)
+            except GatewayClientError as exc:
+                raise _open_failure(session_id, "session.mutate workspace", exc)
         if "cwd" not in info and self._conn:
             await self._conn.session_update(session_id=held_id, update=acp.update_agent_message_text(
                 "Attached to the gateway's existing session policy; editor cwd is not applied.\n"))
@@ -380,18 +451,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if "acp-session-mcp-v1" not in descriptor.get("capabilities", []):
                 raise GatewayClientError("acp_mcp_policy_unavailable")
             resume_params['editor'] = {'mcp_servers': [s.model_dump(by_alias=True) for s in mcp_servers]}
-        try:
-            snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
-        except GatewayRPCError as exc:
-            if str(exc) != "acp_mcp_policy_conflict":
-                raise
-            # The editor's MCP config changed: the owner re-binds the session's servers (control
-            # capability, idle only), as the workspace move above, instead of refusing the thread.
-            await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
-            snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+        snapshot, deferred = await self._resumed(client, session_id, resume_params)
         await self._adopt(session_id, snapshot)
-        if 'editor' in resume_params:
+        if 'editor' in resume_params and deferred is None:
             self._editor_mcp[session_id] = resume_params['editor']
+            self._pending_editor_mcp.pop(session_id, None)  # this open rebound it itself
         from acp_adapter.server import _history_replay_updates
         if self._conn:
             # The editor replays the live transcript in stored order, as main's ACP did; archived rows
@@ -403,7 +467,63 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             self._permission(session_id, pending)
         await self._notify_unknown(session_id)
         await self._request_live_reasoning(client, session_id)
-        return await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id)
+        fields = await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id)
+        if deferred:
+            # Owed after the reply: the editor holds no session to route it to until then.
+            self._after_reply(held_id, deferred)
+        return fields
+
+    async def _resumed(self, client, session_id, resume_params):
+        """``(snapshot, deferred rebind notice)`` for the ``session.resume`` an open names.
+
+        A changed editor server list the owner refuses while a turn runs must not fail the open: the
+        session opens on the binding the owner already holds, and the new list waits for idle."""
+        from hermes_cli.gateway_client import GatewayRPCError
+        try:
+            snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+        except GatewayRPCError as exc:
+            if str(exc) != "acp_mcp_policy_conflict":
+                raise _open_failure(session_id, "session.resume", exc)
+            editor = resume_params["editor"]
+            # The editor's MCP config changed: the owner re-binds the session's servers (control
+            # capability, idle only), as the workspace move above, instead of refusing the thread.
+            try:
+                await self._rebind_editor_mcp(client, session_id, editor)
+            except GatewayRPCError as rebind:
+                if str(rebind) not in {"session_busy", "unknown_execution"}:
+                    raise _open_failure(session_id, "session.mutate editor_mcp", rebind)
+                self._pending_editor_mcp[session_id] = editor
+                try:
+                    snapshot = await client.rpc("session.resume", session_id=session_id)
+                except GatewayRPCError as stored:
+                    raise _open_failure(session_id, "session.resume (stored binding)", stored)
+                return snapshot, _deferred_rebind_text(editor)
+            try:
+                snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+            except GatewayRPCError as rebound:
+                raise _open_failure(session_id, "session.resume (rebound)", rebound)
+        return snapshot, None
+
+    async def _flush_editor_mcp(self, session_id):
+        """Apply a rebind a running turn deferred, at the session's next idle.
+
+        Still busy (another turn landed first): the list keeps waiting for the following one."""
+        editor = self._pending_editor_mcp.get(session_id)
+        if editor is None:
+            return
+        client = await self._client()
+        try:
+            await self._rebind_editor_mcp(client, session_id, editor)
+        except GatewayClientError as exc:
+            if str(exc) in {"session_busy", "unknown_execution"}:
+                return
+            logger.info("Deferred editor MCP rebind on %s refused: %s", session_id, exc)
+            self._pending_editor_mcp.pop(session_id, None)
+            return
+        self._pending_editor_mcp.pop(session_id, None)
+        self._editor_mcp[session_id] = editor
+        self._after_reply(self._editor_id(session_id), _tools_changed_notice(
+            {"mcp_servers": [server.get("name") for server in editor.get("mcp_servers") or []]}))
 
     @staticmethod
     def _moved(info, cwd):
@@ -478,15 +598,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._unacked.pop(session_id, None)
         result = await self._mutations.apply(client, session_id, 'branch', payload)
         child = result['branched_session_id']
-        if self._moved(info, cwd):
-            await self._move_workspace(client, child, cwd)
-        await self._adopt(child, await client.rpc('session.resume', session_id=child))
-        if payload or session_id in self._editor_mcp:
-            self._editor_mcp[child] = payload or self._editor_mcp[session_id]
-        self._mutations.acknowledge(session_id, 'branch', payload)
-        info = self._snapshots[child].get('info') or await client.rpc('session.info', session_id=child)
-        await self._request_live_reasoning(client, child)
-        return ForkSessionResponse(session_id=child, **await self._session_fields(child, info, child))
+        async with self._opening(child):
+            if self._moved(info, cwd):
+                await self._move_workspace(client, child, cwd)
+            await self._adopt(child, await client.rpc('session.resume', session_id=child))
+            if payload or session_id in self._editor_mcp:
+                self._editor_mcp[child] = payload or self._editor_mcp[session_id]
+            self._mutations.acknowledge(session_id, 'branch', payload)
+            info = self._snapshots[child].get('info') or await client.rpc('session.info', session_id=child)
+            await self._request_live_reasoning(client, child)
+            return ForkSessionResponse(session_id=child, **await self._session_fields(child, info, child))
 
     async def set_session_model(self, model_id, session_id, **kwargs):
         from acp.schema import SetSessionModelResponse
@@ -552,11 +673,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     def _model_confirmer(self, session_id):
         """The owner's guarded-model confirmation as an ACP permission request (the mechanism
         approvals use): "Switch anyway" re-sends the mutation once with the owner's token; deny,
-        dismissal or a lost editor keeps the current model. None without an editor connection."""
+        dismissal or a lost editor keeps the current model. None without an editor connection.
+
+        A question for the editor is never asked inside an open (``_opening``): the open answers with
+        the session, and the caller says the refusal after that reply. A request the editor cannot
+        answer is the same refusal, never an exception that fails the open."""
         if self._conn is None:
             return None
 
         async def confirm(refusal):
+            if session_id in self._opening_sessions:
+                logger.info("ACP model confirmation on %s deferred: the session is still opening", session_id)
+                return False
             from acp.schema import AllowedOutcome, PermissionOption
             from agent.i18n import t
             from hermes_cli.gateway_mutations import confirmation_title
@@ -570,8 +698,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             options = [PermissionOption(option_id="allow_once", kind="allow_once",
                                         name=t("cli.model.choice_switch_anyway")),
                        PermissionOption(option_id="deny", kind="reject_once", name=t("cli.model.choice_cancel"))]
-            response = await self._conn.request_permission(session_id=self._editor_id(session_id),
-                                                           tool_call=tool_call, options=options)
+            if self._conn is None:  # the editor dropped while its own pick was in flight
+                return False
+            try:
+                response = await self._conn.request_permission(session_id=self._editor_id(session_id),
+                                                               tool_call=tool_call, options=options)
+            except Exception as exc:
+                # The raw reason, once: an editor that cannot route the request (T3 wires
+                # permissions only inside a turn), or a lost transport, denies by default.
+                logger.info("ACP model confirmation on %s not asked: %s", session_id, exc)
+                return False
             return isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "allow_once"
         return confirm
 
@@ -595,7 +731,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         the model ``set_session_model``'s pick, the effort the owner's ``reasoning`` mutation (``default``
         = ``/reasoning reset``), and the tier its session-scoped speed setting.
         Another id is accepted so editors do not fail on their own config writes,
-        as main did. The reply is the full list, read back from the owner."""
+        as main did. The reply is the full list, read back from the owner.
+
+        A write the owner refused (a guarded model the editor cannot be asked about, an idle-only
+        control while a turn runs, a tier this route does not offer) is answered by that list — the
+        value in force — and named once after the reply. It never fails the open that carried it: the
+        editor applies its own stored picks through this verb while it is still opening the thread."""
         from acp.schema import SetSessionConfigOptionResponse
         from acp_adapter.gateway_session_meta import (
             REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID, SERVICE_TIER_LABELS, current_mode, model_state,
@@ -603,6 +744,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         )
         from acp_adapter.modes import EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE
         editor_id, session_id = session_id, self._held_session(session_id)
+        refusal = None
         if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
             if value not in EDIT_APPROVAL_POLICY_TO_MODE:
                 raise GatewayClientError("invalid_params")
@@ -610,21 +752,61 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         elif config_id == "model":
             if not isinstance(value, str):
                 raise GatewayClientError("invalid_params")
-            await self.set_session_model(model_id=value, session_id=editor_id)
+            refusal = await self._configured_model(session_id, editor_id, value)
         elif config_id == REASONING_CONFIG_ID:
             if value not in reasoning_choices():
                 raise GatewayClientError("invalid_params")
-            await self._idle_control(session_id, "reasoning", {"effort": None if value == "default" else value},
-                                     "Reasoning effort")
+            refusal = await self._idle_control(session_id, "reasoning",
+                                               {"effort": None if value == "default" else value},
+                                               "Reasoning effort", report=True)
         elif config_id == SERVICE_TIER_CONFIG_ID:
             if not isinstance(value, str) or value not in SERVICE_TIER_LABELS:
                 raise GatewayClientError('invalid_params')
-            self._unacked.pop(session_id, None)
-            await (await self._client()).rpc('config.set', session_id=session_id, key='fast', value=value)
+            refusal = await self._service_tier(session_id, value)
         info = await (await self._client()).rpc("session.info", session_id=session_id)
         models = await asyncio.to_thread(model_state, info)
-        return SetSessionConfigOptionResponse(config_options=await session_config_options(
-            self._gateway, session_id, models, info, self._modes.get(session_id) or current_mode(info)))
+        options = await session_config_options(
+            self._gateway, session_id, models, info, self._modes.get(session_id) or current_mode(info))
+        if refusal:
+            self._after_reply(editor_id, refusal)
+        return SetSessionConfigOptionResponse(config_options=options)
+
+    async def _configured_model(self, session_id, editor_id, model_id):
+        """Apply an editor's own model-picker write; return the refusal text, or None when it landed.
+
+        A guarded target is confirmed through a permission request, which the editor can only answer
+        outside an open (and may fail to answer at all). Either way nothing was written, so the
+        picker's current value stays the committed model and the transcript says why once."""
+        from acp_adapter.gateway_commands import refused_pick_text
+        from hermes_cli.models import parse_model_input
+        opening = session_id in self._opening_sessions
+        try:
+            await self.set_session_model(model_id=model_id, session_id=editor_id)
+        except GatewayClientError as exc:
+            if str(exc) != 'model_switch_cancelled':
+                raise
+            _provider, target = await asyncio.to_thread(parse_model_input, model_id, '')
+            info = await (await self._client()).rpc("session.info", session_id=session_id)
+            return refused_pick_text({
+                'model': info.get('model'), 'provider': info.get('provider'),
+                'target_model': target or model_id,
+                'reason': ('it was not asked while the session was opening' if opening
+                           else 'the confirmation could not be asked')})
+        return None
+
+    async def _service_tier(self, session_id, value):
+        """The session-scoped speed choice; return the refusal text, or None when it landed.
+
+        A tier this route does not offer (``fast_unavailable``) is a picker the reply simply stops
+        offering, not an error that would abort the editor's open."""
+        self._unacked.pop(session_id, None)
+        try:
+            await (await self._client()).rpc('config.set', session_id=session_id, key='fast', value=value)
+        except GatewayClientError as exc:
+            if str(exc) not in {"fast_unavailable", "invalid_params"}:
+                raise
+            return f"Speed tier {value} is not offered on this session's route; the tier stays as it was."
+        return None
 
     async def _set_edit_policy(self, session_id, policy):
         """The owner's ``edit_policy`` mutation; every surface attached to the session reads the
@@ -633,8 +815,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         await self._idle_control(session_id, "edit_policy", {"policy": policy}, "Mode")
         self._modes[session_id] = EDIT_APPROVAL_POLICY_TO_MODE[policy]
 
-    async def _idle_control(self, session_id, operation, payload, label):
-        """A revision-fenced owner mutation that applies to idle sessions only, like a model pick."""
+    async def _idle_control(self, session_id, operation, payload, label, *, report=False):
+        """A revision-fenced owner mutation that applies to idle sessions only, like a model pick.
+
+        ``report`` returns the refusal's text instead of raising it: a picker write is answered by
+        the option list it re-reads, never by an error that would abort the editor's open."""
         client = await self._client()
         self._unacked.pop(session_id, None)
         try:
@@ -647,11 +832,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             text = (f"{label} changes apply when the session is idle; try again after this turn."
                     if str(exc) == "session_busy" else f"{label} changes wait for the lost turn: "
                     + self._unknown_recovery(session_id, submitted=False).removeprefix("unknown_execution: "))
+            if report:
+                return text
             if self._conn:
                 await self._conn.session_update(session_id=self._editor_id(session_id),
                                                 update=acp.update_agent_message_text(text + "\n"))
             raise acp.RequestError(-32603, text) from exc
         self._mutations.acknowledge(session_id, operation, payload)
+        return None
 
     async def list_sessions(self, cursor=None, cwd=None, **kwargs):
         from acp.schema import ListSessionsResponse, SessionInfo
@@ -1076,6 +1264,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, text + "\n\n"))
                 self._end_message(sid)
         elif kind == "message.complete":
+            if sid in self._pending_editor_mcp:
+                # The turn the rebind waited behind has ended: this is the idle window it wanted.
+                task = asyncio.create_task(self._flush_editor_mcp(sid))
+                self._background.add(task)
+                task.add_done_callback(self._background.discard)
             if aid in self._settling or aid in self._receipted:
                 # A retry's terminal receipt claimed this reply; it is shown once, from there.
                 self._streamed.pop(aid, None)

@@ -245,6 +245,35 @@ repair is session rotation, not another row.
 
 `fork_session()` deep-copies message history into a new live session, preserving conversation state while giving the fork its own session ID and cwd.
 
+### Opening a session (create, load, resume, fork)
+
+An open answers with the session, and that is all it owes the editor. Until that reply lands the
+editor holds no session, so it has nowhere to hang an ACP card: a `session/request_permission`
+emitted in that window throws in the client's handler, and the refusal fails the open. Measured
+2026-12-06 in T3 Code: `session/load` succeeded, the `session/set_config_option` that followed died
+with `AcpRequestError` (`A request handler failed for method 'session/request_permission'`), and the
+thread could not be opened again while every retry repeated the same three calls.
+
+The gateway path (`acp_adapter/gateway_server.py`) holds that rule:
+
+- `_opening` marks a session for the whole of its open; `_model_confirmer` answers "not now" for a
+  guarded model pick raised inside it, so the write is a refusal rather than a question.
+- `session/set_config_option` — the verb an editor also uses to apply its own stored picks while it
+  opens a thread — answers with the pickers read back from the owner, showing the value in force,
+  for every refusal it can meet: a guarded model whose confirmation could not be asked
+  (`refused_pick_text`), an idle-only control refused by a running turn, a speed tier this route
+  does not offer. One line names the refusal in the transcript after the reply.
+- A failed `request_permission` (the editor cannot route the card, the transport dropped, the client
+  answers with an error) is a denial: the committed model stays, and the same refusal text is what
+  the editor reads. Nothing raises out of the picker write.
+- A changed editor MCP server list on a session whose turn runs is refused by the owner
+  (`acp_mcp_policy_conflict`, then `session_busy` for the rebind). The open then answers with the
+  binding the owner already holds, parks the new list in `_pending_editor_mcp`, and `_flush_editor_mcp`
+  applies it when that session's turn ends; one line says the rebind was deferred.
+- `_open_failure` records the step an open died on, once, with the step name and the owner's own
+  reason: the editor keeps only `resume_failed`, and a cause that cannot be read back leaves every
+  later explanation a guess.
+
 ## Provider/auth behavior
 
 ACP does not implement its own auth store.

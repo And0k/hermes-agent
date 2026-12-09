@@ -61,14 +61,23 @@ async def test_tier_picker_changes_only_its_session_and_tracks_other_viewers(dae
 
 @pytest.mark.platforms('linux')
 @pytest.mark.asyncio
-async def test_unsupported_route_has_no_tier_picker_and_refuses_a_direct_pick(daemon, tmp_path):
+async def test_unsupported_route_has_no_tier_picker_and_answers_a_direct_pick_with_the_pickers(daemon, tmp_path):
+    """A stale editor may still send its stored tier pick while opening a thread; the refusal is the
+    pickers' own current value plus one line, never an error that would fail that open."""
     async with editor(daemon, tmp_path) as acp:
         await acp.rpc('initialize', protocolVersion=1, clientCapabilities={})
         created = (await acp.rpc('session/new', cwd=str(tmp_path), mcpServers=[]))['result']
+        sid = created['sessionId']
         assert 'service_tier' not in {option['id'] for option in created['configOptions']}
-        picked = await acp.rpc('session/set_config_option', sessionId=created['sessionId'],
+        start = len(acp.frames)
+        picked = await acp.rpc('session/set_config_option', sessionId=sid,
                                configId='service_tier', value='ultrafast')
-        assert 'error' in picked, picked
+        assert 'result' in picked, picked
+        assert 'service_tier' not in {option['id'] for option in picked['result']['configOptions']}
+        await async_wait_until(
+            lambda: any('is not offered' in update['content']['text']
+                        for update in _updates(acp, sid, 'agent_message_chunk', start)),
+            timeout=10, what='the refused tier named in the transcript')
 
 
 @pytest.mark.asyncio
