@@ -74,6 +74,8 @@ model:
 
 Re-selecting the model you're already on never prompts (the cache stays warm), and sessions with no measured context (fresh sessions, non-live surfaces) are exempt.
 
+In an ACP editor the same confirmation arrives as a permission request. Not every ACP client can show one outside a running turn — one that answers with a protocol error cannot ask at all. Outside a session's opening the pick is the editor's own, so only the large-context cost warning is applied without the prompt and written into the transcript; the expensive-model and data-training warnings keep the current model wherever they cannot be asked. A pick the editor re-applies while it opens the thread is never confirmed by switching: the session opens on the model it already holds and names the refusal.
+
 ### Unattended data-training tiers
 
 Models with a `-contributor` suffix (e.g. `muse-spark-1.2-contributor`, `muse-spark-1.3-contributor`) are discounted because the vendor may train on your prompts and completions. Interactive model selection always shows a confirmation prompt. Non-interactive startup paths such as Kanban workers and cron agents fail closed because they cannot ask that question.

@@ -322,14 +322,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         A session update sent from inside an open reaches an editor that does not hold the session
         yet; the refusal it answers for is owed after the reply, as ``_after_attach`` schedules its
         notices."""
-        conn = self._conn
-        if conn is None:
+        if self._conn is None:
             return
 
         async def say():
             await asyncio.sleep(0)  # after the reply: the editor routes updates by a known id
             try:
-                await conn.session_update(session_id=editor_id, update=acp.update_agent_message_text(text + "\n"))
+                await self._say(editor_id, text)
             except Exception:
                 # Boundary: a detached editor owes nothing; the refusal was already the reply's value.
                 logger.debug("ACP deferred notice for %s not delivered", editor_id, exc_info=True)
@@ -641,8 +640,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         from hermes_cli.gateway_mutations import model_refusal_text
 
         async def say(text):
-            if self._conn:
-                await self._conn.session_update(session_id=editor_id, update=acp.update_agent_message_text(text + "\n"))
+            await self._say(editor_id, text)
+
         target = ask.get("target_model") or (ask.get("payload") or {}).get("model")
         committed = {"model": ask.get("committed_model"), "provider": ask.get("committed_provider"),
                      "target_model": target}
@@ -676,8 +675,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         dismissal or a lost editor keeps the current model. None without an editor connection.
 
         A question for the editor is never asked inside an open (``_opening``): the open answers with
-        the session, and the caller says the refusal after that reply. A request the editor cannot
-        answer is the same refusal, never an exception that fails the open."""
+        the session, and the caller says the refusal after that reply. Outside it, an editor that
+        answers the request with an error (a client that wires permissions only inside a turn) cannot
+        show the card at all; the pick there is the editor's own, so a refusal carrying nothing but
+        the large-context cost warning lands unasked with that warning in the transcript. Cost and
+        data-policy guards stay fail-closed: consent is not something an unattended path decides."""
         if self._conn is None:
             return None
 
@@ -685,9 +687,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if session_id in self._opening_sessions:
                 logger.info("ACP model confirmation on %s deferred: the session is still opening", session_id)
                 return False
+            from acp.exceptions import RequestError
             from acp.schema import AllowedOutcome, PermissionOption
             from agent.i18n import t
-            from hermes_cli.gateway_mutations import confirmation_title
+            from hermes_cli.gateway_mutations import confirmation_title, model_unconfirmed_text
             title = confirmation_title(refusal)
             tool_call = acp.update_tool_call(
                 f"model-confirm-{uuid.uuid4().hex[:12]}", title=f"{title}: {refusal.get('target_model', '')}",
@@ -703,13 +706,33 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             try:
                 response = await self._conn.request_permission(session_id=self._editor_id(session_id),
                                                                tool_call=tool_call, options=options)
+            except RequestError as exc:
+                # The editor answered, and its answer is "I cannot show this": not a denial by a
+                # person, so the cost warning alone may carry the pick the user already made.
+                guards = {warning.get('kind') for warning in refusal.get('warnings') or []}
+                if guards - {'context_cache'}:
+                    logger.info("ACP model confirmation on %s could not be asked (%s); the model stays",
+                                session_id, exc)
+                    return False
+                logger.warning("Session %s: model confirmation could not be asked (%s); applying %s unasked",
+                               session_id, exc, refusal.get('target_model'))
+                await self._say(self._editor_id(session_id), model_unconfirmed_text(refusal))
+                return True
             except Exception as exc:
-                # The raw reason, once: an editor that cannot route the request (T3 wires
-                # permissions only inside a turn), or a lost transport, denies by default.
+                # A lost transport or a timeout: nothing says the editor is listening, so no pick lands.
                 logger.info("ACP model confirmation on %s not asked: %s", session_id, exc)
                 return False
             return isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "allow_once"
         return confirm
+
+    async def _say(self, editor_id, text):
+        """One line to the editor, addressed by the id it holds.
+
+        For an answer it asked for and cannot receive as a prompt: a dialog it cannot render, a
+        refusal owed after the reply that carried it."""
+        if self._conn is not None:
+            await self._conn.session_update(session_id=editor_id,
+                                            update=acp.update_agent_message_text(text + "\n"))
 
     def _held_session(self, session_id):
         session_id = self._aliases.get(session_id, session_id)

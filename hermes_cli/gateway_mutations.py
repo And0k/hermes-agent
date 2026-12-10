@@ -94,6 +94,13 @@ def model_refusal_text(refusal, *, confirmed=False):
     return f"{refusal['confirm_message']}\n\nModel not switched: {reason}"
 
 
+def model_unconfirmed_text(refusal):
+    """A guarded cost warning applied without its prompt: the editor could not show the question,
+    so the warning the prompt would have carried is said in the transcript instead."""
+    return (f"{refusal['confirm_message']}\n\n"
+            "Model switched without confirmation: this editor cannot show the confirmation prompt.")
+
+
 def confirmation_title(refusal):
     """The one prompt title for the owner's guard warnings (as ``combined_selection_warning``)."""
     warnings = refusal.get('warnings') or []

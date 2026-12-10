@@ -139,3 +139,70 @@ async def test_acp_set_session_model_asks_through_request_permission(tmp_path, m
 
 async def _ready(value):
     return value
+
+
+def _guarded(kind='context_cache'):
+    """The owner's refusal for a pick its guard flagged; the kind decides who may answer it."""
+    return {'status': 'confirmation_required', 'confirm_required': True, 'confirm': 'token',
+            'target_model': 'pricey', 'target_provider': 'custom',
+            'confirm_message': 'THIS SESSION HOLDS ~157,556 TOKENS OF CONTEXT.',
+            'warnings': [{'kind': kind, 'title': 'Large Context Switch Warning', 'message': 'm'}]}
+
+
+class _UnhearingEditor:
+    """An ACP client that wires permission handling only for a running turn: its answer to a
+    request outside one is a protocol error, not an outcome."""
+
+    def __init__(self, error):
+        self.error, self.asked, self.said = error, [], []
+
+    async def request_permission(self, session_id, tool_call, options):
+        self.asked.append(tool_call)
+        raise self.error
+
+    async def session_update(self, session_id, update):
+        self.said.append((session_id, getattr(getattr(update, 'content', None), 'text', '')))
+
+
+def _confirmer(editor, opening=()):
+    from acp_adapter.gateway_server import GatewayACPAgent
+    agent = GatewayACPAgent()
+    agent._conn = editor
+    agent._opening_sessions.update(opening)
+    return agent._model_confirmer('sid-1')
+
+
+def _unaskable():
+    from acp.exceptions import RequestError
+    return RequestError.internal_error({'message': 'ACP request handler failed for method '
+                                                   "'session/request_permission'"})
+
+
+@pytest.mark.asyncio
+async def test_acp_applies_a_cost_warning_it_cannot_ask_and_says_it_in_the_transcript():
+    """Outside an open the pick is the user's own; the one refusal that still lands when the editor
+    cannot render the card is the large-context cost warning, written into the transcript."""
+    editor = _UnhearingEditor(_unaskable())
+    assert await _confirmer(editor)(_guarded()) is True
+    assert len(editor.said) == 1 and editor.said[0][0] == 'sid-1'
+    assert 'THIS SESSION HOLDS ~157,556 TOKENS OF CONTEXT.' in editor.said[0][1]
+    assert 'Model switched without confirmation' in editor.said[0][1]
+
+
+@pytest.mark.asyncio
+async def test_acp_keeps_the_model_when_a_consent_guard_cannot_be_asked():
+    """A data-training tier is a consent, never a cost warning: no answer is no consent, and the
+    refusal is the pickers' answer rather than an exception out of the config write."""
+    editor = _UnhearingEditor(_unaskable())
+    assert await _confirmer(editor)(_guarded('data_policy')) is False
+    assert editor.said == []
+
+
+@pytest.mark.asyncio
+async def test_acp_asks_nothing_inside_the_open_it_is_still_answering():
+    """The measured defect: a question asked while the open's reply is still owed has no session to
+    hang on and the client's handler throws. Inside the open the answer is "not now" — no card, and
+    not even the cost warning that lands unasked outside it."""
+    editor = _UnhearingEditor(_unaskable())
+    assert await _confirmer(editor, opening=('sid-1',))(_guarded()) is False
+    assert editor.asked == [] and editor.said == []
