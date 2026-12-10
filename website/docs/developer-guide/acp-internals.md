@@ -195,6 +195,17 @@ Mapping:
 
 Timeouts and bridge failures deny by default.
 
+### Model picks that need a confirmation
+
+A guarded model pick on the gateway path (`acp_adapter/gateway_server.py::_model_confirmer`) is the
+same `session/request_permission` ask. Clients differ in whether they can show one outside a
+running turn: a client whose permission handler errors cannot ask at all. The pick is the editor's
+own and every attach re-applies it, so failing the config write there would leave the session
+unopenable; a refusal carrying only the `context_cache` warning is applied unasked, and the warning
+reaches the transcript as a message. The `cost` and `data_policy` warnings stay fail-closed: a pick
+made expensive, or consent to train on the data, is not something an unattended path decides. What
+the user sees: [Configuring models](../user-guide/configuring-models.md).
+
 ### Tool rendering helpers
 
 `acp_adapter/tools.py` maps Hermes tools to ACP tool kinds and builds editor-facing content.

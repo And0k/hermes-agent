@@ -139,3 +139,54 @@ async def test_acp_set_session_model_asks_through_request_permission(tmp_path, m
 
 async def _ready(value):
     return value
+
+
+def _cost_refusal(kind='context_cache'):
+    return {'status': 'confirmation_required', 'confirm_required': True, 'confirm': 'token',
+            'target_model': 'pricey', 'target_provider': 'custom',
+            'confirm_message': 'THIS SESSION HOLDS ~157,556 TOKENS OF CONTEXT.',
+            'warnings': [{'kind': kind, 'title': 'Large Context Switch Warning', 'message': 'm'}]}
+
+
+class _UnhearingEditor:
+    """An ACP client that wires permission handling only for a running turn: its answer to a
+    request outside one is a protocol error, not an outcome."""
+
+    def __init__(self, error):
+        self.error, self.said = error, []
+
+    async def request_permission(self, session_id, tool_call, options):
+        raise self.error
+
+    async def session_update(self, session_id, update):
+        self.said.append((session_id, getattr(getattr(update, 'content', None), 'text', '')))
+
+
+@pytest.mark.asyncio
+async def test_acp_applies_a_cost_warning_it_cannot_ask_and_says_it_in_the_transcript():
+    from acp.exceptions import RequestError
+    from acp_adapter.gateway_server import GatewayACPAgent
+
+    agent = GatewayACPAgent()
+    agent._conn = _UnhearingEditor(RequestError.internal_error({'message': 'ACP request handler failed'}))
+    confirm = agent._model_confirmer('sid-1')
+    assert await confirm(_cost_refusal()) is True, 'an unaskable cost warning refused the pick'
+    assert len(agent._conn.said) == 1 and agent._conn.said[0][0] == 'sid-1'
+    text = agent._conn.said[0][1]
+    assert 'THIS SESSION HOLDS ~157,556 TOKENS OF CONTEXT.' in text
+    assert 'Model switched without confirmation' in text
+
+
+@pytest.mark.asyncio
+async def test_acp_still_fails_closed_on_a_consent_guard_it_cannot_ask():
+    """A data-training tier is a consent, never a cost warning: no answer is no consent."""
+    from acp.exceptions import RequestError
+    from acp_adapter.gateway_server import GatewayACPAgent
+
+    agent = GatewayACPAgent()
+    agent._conn = _UnhearingEditor(RequestError.internal_error({'message': 'ACP request handler failed'}))
+    confirm = agent._model_confirmer('sid-1')
+    with pytest.raises(RequestError):
+        await confirm(_cost_refusal('data_policy'))
+    assert agent._conn.said == []
+

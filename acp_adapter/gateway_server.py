@@ -520,8 +520,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         from hermes_cli.gateway_mutations import model_refusal_text
 
         async def say(text):
-            if self._conn:
-                await self._conn.session_update(session_id=editor_id, update=acp.update_agent_message_text(text + "\n"))
+            await self._say(editor_id, text)
         target = ask.get("target_model") or (ask.get("payload") or {}).get("model")
         committed = {"model": ask.get("committed_model"), "provider": ask.get("committed_provider"),
                      "target_model": target}
@@ -552,14 +551,20 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     def _model_confirmer(self, session_id):
         """The owner's guarded-model confirmation as an ACP permission request (the mechanism
         approvals use): "Switch anyway" re-sends the mutation once with the owner's token; deny,
-        dismissal or a lost editor keeps the current model. None without an editor connection."""
+        dismissal or a lost editor keeps the current model. None without an editor connection.
+
+        An editor that answers this request with an error (a client that wires permissions only
+        inside a turn, as T3 Code does) cannot show the question at all. The pick is its own, so a
+        refusal this code can only cost the editor money, not policy consent, lands unasked with
+        the warning in the transcript instead of failing every attach of the session."""
         if self._conn is None:
             return None
 
         async def confirm(refusal):
+            from acp.exceptions import RequestError
             from acp.schema import AllowedOutcome, PermissionOption
             from agent.i18n import t
-            from hermes_cli.gateway_mutations import confirmation_title
+            from hermes_cli.gateway_mutations import confirmation_title, model_unconfirmed_text
             title = confirmation_title(refusal)
             tool_call = acp.update_tool_call(
                 f"model-confirm-{uuid.uuid4().hex[:12]}", title=f"{title}: {refusal.get('target_model', '')}",
@@ -570,10 +575,29 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             options = [PermissionOption(option_id="allow_once", kind="allow_once",
                                         name=t("cli.model.choice_switch_anyway")),
                        PermissionOption(option_id="deny", kind="reject_once", name=t("cli.model.choice_cancel"))]
-            response = await self._conn.request_permission(session_id=self._editor_id(session_id),
-                                                           tool_call=tool_call, options=options)
+            if self._conn is None:  # the editor dropped while its own pick was in flight
+                return False
+            try:
+                response = await self._conn.request_permission(session_id=self._editor_id(session_id),
+                                                               tool_call=tool_call, options=options)
+            except RequestError as exc:
+                # Only the cost warning is advice about money; every other guard is a consent the
+                # unattended path must not manufacture (as a data-training tier already is not).
+                if {w.get('kind') for w in refusal.get('warnings') or []} - {'context_cache'}:
+                    raise
+                logger.warning("Session %s: model confirmation could not be asked (%s); applying %s unasked",
+                               session_id, exc, refusal.get('target_model'))
+                await self._say(session_id, model_unconfirmed_text(refusal))
+                return True
             return isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "allow_once"
         return confirm
+
+    async def _say(self, session_id, text):
+        """One line in the editor's transcript, for an answer it asked for and cannot receive as a
+        prompt (a dialog it cannot render, a lost turn)."""
+        if self._conn is not None:
+            await self._conn.session_update(session_id=self._editor_id(session_id),
+                                            update=acp.update_agent_message_text(text + "\n"))
 
     def _held_session(self, session_id):
         session_id = self._aliases.get(session_id, session_id)
