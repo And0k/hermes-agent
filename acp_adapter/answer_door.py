@@ -223,7 +223,8 @@ class AnswerDoor:
             _rpc(2, "tools/call", {"name": _TOOL, "arguments": arguments}),
         )) + "\n"
         try:
-            done = subprocess.run(list(self._command), input=payload, capture_output=True, text=True,
+            done = subprocess.run(list(self._command), input=payload, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace",
                                   timeout=timeout, check=False)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             return DoorOutcome(False, "stdio", _one_line(exc))
