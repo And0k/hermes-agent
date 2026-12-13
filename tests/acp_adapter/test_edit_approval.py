@@ -450,3 +450,33 @@ def test_requester_reason_reaches_the_tool_error_and_nothing_is_written(tmp_path
 
     assert "no viewer can answer an edit prompt" in result["error"]
     assert target.read_text(encoding="utf-8") == "before\n"
+
+
+def test_a_registered_door_is_an_approver_so_the_edit_is_asked(monkeypatch, tmp_path):
+    """The warden's door attaches per call: between calls no subscriber holds session:approve,
+    yet a live registration means the card can be answered by prompt id, so the edit is asked
+    (default/t_12081231). Once the lease lapses the old visible refusal comes back."""
+    from gateway import approval_registry, session_local_editor as local_editor
+    from tools import approval_context
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    authority = _fake_authority(capabilities=("session:read",))
+    _bind_turn(monkeypatch, authority)
+    notified = []
+    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+                        _fake_wait(notified, "once"))
+    try:
+        approval_registry.register("sid", "user:door", 60)
+        assert local_editor.request_editor_edit(
+            EditProposal("write_file", "out.txt", None, "x", {})) is True
+        assert [entry["request_id"] for entry in notified] == ["req-1"]
+
+        expiry = approval_registry.state("sid")["live"][0].expires_at
+        monkeypatch.setattr(approval_registry, "alive",
+                            lambda session_id, now=None: approval_registry._is_live(
+                                approval_registry.state(session_id, now=now or expiry + 1)["live"]))
+        answer = local_editor.request_editor_edit(EditProposal("write_file", "out.txt", None, "x", {}))
+        assert isinstance(answer, str) and "no viewer" in answer
+        assert len(notified) == 1, "an expired registration publishes nothing"
+    finally:
+        approval_context.set_turn_authority(None)

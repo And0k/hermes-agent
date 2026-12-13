@@ -5686,6 +5686,28 @@ export interface StoredTranscriptRow {
   truncated?: boolean | null
   [key: string]: unknown
 }
+export interface CanonicalApproverAttachParams {
+  profile?: string | null
+  session_id: string
+  lease_s: number
+}
+export interface CanonicalApproverResult {
+  registered: boolean
+  session_id: string
+  profile: string
+  principal?: string | null
+  lease_s?: number | null
+  expires_at?: number | null
+}
+export interface CanonicalApproverTouchParams {
+  profile?: string | null
+  session_id: string
+  lease_s?: number | null
+}
+export interface CanonicalSessionParams {
+  profile?: string | null
+  session_id: string
+}
 /** Open: the plugin's handler owns every other key. ``session_id`` names the session the call acts in and passes that session's authorization first. */
 export interface PluginRpcParams {
   session_id?: string | null
@@ -7232,6 +7254,12 @@ export const RPC_METHODS = [
 export interface CanonicalRpcMethods {
   /** Forward one A2A input into the conversation its identity tuple names. */
   'a2a.forward': { params: A2aForwardParams; result: A2aForwardResult }
+  /** Register the calling principal as an approver of this session for lease_s seconds, so an edit approval is asked instead of refused while no client is attached. Attaching again replaces the caller's own record. Needs session:approve; refusals: not_found, permission_denied, profile_mismatch, invalid_params (lease_s must be positive). */
+  'approval.approver.attach': { params: CanonicalApproverAttachParams; result: CanonicalApproverResult }
+  /** Withdraw the calling principal's own registration. registered says whether a record was removed. Needs session:approve. */
+  'approval.approver.detach': { params: CanonicalSessionParams; result: CanonicalApproverResult }
+  /** Keep the calling principal's own registration alive because it called again. A lease with more than half of itself left is not rewritten. registered is false when nothing live was there to extend: a refresh never revives an expired record, the caller attaches again. Needs session:approve. */
+  'approval.approver.touch': { params: CanonicalApproverTouchParams; result: CanonicalApproverResult }
   'approval.respond': { params: CanonicalApprovalParams; result: PromptResponseResult }
   'bot_relay.cancel': { params: CanonicalBotCancelParams; result: CanonicalBotCancelResult }
   'bot_relay.deliver': { params: CanonicalBotDeliverParams; result: BotRelayDeliverResult }
@@ -7323,6 +7351,9 @@ export interface CanonicalRpcMethods {
 export type CanonicalRpcMethod = keyof CanonicalRpcMethods
 export const CANONICAL_RPC_METHODS = [
   'a2a.forward',
+  'approval.approver.attach',
+  'approval.approver.detach',
+  'approval.approver.touch',
   'approval.respond',
   'bot_relay.cancel',
   'bot_relay.deliver',

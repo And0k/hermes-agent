@@ -8146,6 +8146,136 @@
         "title": "CanonicalApprovalParams",
         "type": "object"
       },
+      "CanonicalApproverAttachParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "lease_s": {
+            "exclusiveMinimum": 0,
+            "title": "Lease S",
+            "type": "number"
+          }
+        },
+        "required": [
+          "session_id",
+          "lease_s"
+        ],
+        "title": "CanonicalApproverAttachParams",
+        "type": "object"
+      },
+      "CanonicalApproverResult": {
+        "additionalProperties": false,
+        "properties": {
+          "registered": {
+            "title": "Registered",
+            "type": "boolean"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "principal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Principal"
+          },
+          "lease_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease S"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expires At"
+          }
+        },
+        "required": [
+          "registered",
+          "session_id",
+          "profile"
+        ],
+        "title": "CanonicalApproverResult",
+        "type": "object"
+      },
+      "CanonicalApproverTouchParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "lease_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease S"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "CanonicalApproverTouchParams",
+        "type": "object"
+      },
       "CanonicalAttachedImageResult": {
         "additionalProperties": false,
         "properties": {
@@ -11187,6 +11317,32 @@
           "running"
         ],
         "title": "CanonicalSessionListRow",
+        "type": "object"
+      },
+      "CanonicalSessionParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "CanonicalSessionParams",
         "type": "object"
       },
       "CanonicalSessionRef": {
@@ -50913,6 +51069,60 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/A2aForwardResult"
+        }
+      }
+    },
+    {
+      "name": "approval.approver.attach",
+      "summary": "Register the calling principal as an approver of this session for lease_s seconds, so an edit approval is asked instead of refused while no client is attached. Attaching again replaces the caller's own record. Needs session:approve; refusals: not_found, permission_denied, profile_mismatch, invalid_params (lease_s must be positive).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalApproverAttachParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalApproverResult"
+        }
+      }
+    },
+    {
+      "name": "approval.approver.detach",
+      "summary": "Withdraw the calling principal's own registration. registered says whether a record was removed. Needs session:approve.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalSessionParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalApproverResult"
+        }
+      }
+    },
+    {
+      "name": "approval.approver.touch",
+      "summary": "Keep the calling principal's own registration alive because it called again. A lease with more than half of itself left is not rewritten. registered is false when nothing live was there to extend: a refresh never revives an expired record, the caller attaches again. Needs session:approve.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalApproverTouchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalApproverResult"
         }
       }
     },

@@ -133,27 +133,42 @@ def get_turn_authority() -> _TurnOwner | None:
 
 
 def attached_approver(owner: _TurnOwner | None = None) -> bool:
-    """True when the turn's session has a live subscriber holding ``session:approve``.
+    """True when the turn's session has an approver: a live subscriber holding
+    ``session:approve``, or a live registration from a door that is not attached.
 
     Deliberately session-scoped, not turn-scoped: a turn an automation lane started (a
     background-process completion, a watch notice) runs in the same attached session, and its
     approvals are the person's business exactly as much as their own prompt's — the client is
-    sitting in the thread and can answer. Only the *absence* of such a subscriber means nobody
+    sitting in the thread and can answer. Only the *absence* of such an approver means nobody
     could be asked.
+
+    A control client such as the warden's door attaches only while one of its calls runs, so
+    between calls nobody would be subscribed although the door can still answer a card by
+    prompt id. Its registration (``gateway.approval_registry``, one lease per principal)
+    counts as the approver for exactly as long as the lease lasts: an expired registration
+    falls back to the visible refusal.
     """
     owner = owner if owner is not None else _TURN_AUTHORITY.get()
     if not owner:
         return False
     authority, session_id = owner[0], owner[1]
     live = getattr(getattr(authority, "sessions", {}), "get", lambda _sid: None)(session_id)
-    if live is None:
+    if live is not None:
+        try:
+            with live.event_stream.lock:
+                if any("session:approve" in member.capabilities
+                       for member in live.subscribers.values()):
+                    return True
+        except Exception:
+            logger.debug("approver attachment could not be read", exc_info=True)
+    try:
+        from gateway.approval_registry import alive
+    except ImportError:  # install without the gateway package: no registration to consult
         return False
     try:
-        with live.event_stream.lock:
-            return any("session:approve" in member.capabilities
-                       for member in live.subscribers.values())
+        return alive(session_id)
     except Exception:
-        logger.debug("approver attachment could not be read", exc_info=True)
+        logger.debug("approver registry could not be read", exc_info=True)
         return False
 
 

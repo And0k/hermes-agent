@@ -64,7 +64,9 @@ def request_editor_edit(proposal):
     # completion of a command run in this thread is the person's own work continuing, and they are
     # sitting in the session. Only an unattached session has nobody to ask.
     if owner is None or not attached_approver(owner):
-        logger.warning("edit approval for %s not requested: %s", proposal.path, _NO_VIEWER)
+        from gateway.approval_registry import describe
+        logger.warning("edit approval for %s not requested: %s (%s)", proposal.path, _NO_VIEWER,
+                       describe(owner[1]) if owner else "no turn authority")
         return _NO_VIEWER
 
     authority, session_id, generation = owner

@@ -293,6 +293,16 @@ A messaging approval never asks you to approve a command you cannot read in full
 
 The `HERMES_EXEC_ASK=1` environment variable is automatically set when running the gateway.
 
+#### Registered approvers (a door without a connection)
+
+An approver is not only an attached client. A control client that keeps no connection open between calls registers itself as an approver of one session with a lease, and answers cards by prompt id while it is registered:
+
+- `approval.approver.attach` with `lease_s` registers the caller, replacing its own earlier record;
+- `approval.approver.touch` keeps it alive, because the caller called again (a lease with more than half of itself left is not rewritten);
+- `approval.approver.detach` withdraws it.
+
+All three need `session:approve`, the same capability as answering a card, and the principal is the caller's authenticated identity, never a parameter of the frame. While a registration is live, an edit approval on that session is asked instead of refused. The lease only withdraws the right to ask: it never settles a pending card, and nothing resolves by time. Past its expiry the registration is dropped on the next read (no sweep, no line), and the refusal is the same visible *no viewer can answer an edit prompt* sentence as before. Registrations live in the serving profile's own Hermes home, so one profile's door never approves another profile's session, and each registration, refresh and withdrawal writes one line to `logs/approvers.log` there.
+
 #### Who can answer an approval in a shared chat (`approvals.approvers`)
 
 By default any member admitted to the chat can answer a pending approval, whoever's message raised it. In a group, channel or shared thread you can bind each approval to the person who asked instead:
