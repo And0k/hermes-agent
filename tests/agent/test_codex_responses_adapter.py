@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1082,3 +1084,37 @@ def test_preflight_accepts_developer_role_and_omitted_instructions():
             "input": [{"role": "system", "content": "bad"}],
             "store": False,
         })
+
+
+_SUBQ_400_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "codex_responses"
+    / "subq_go_tool_result_400.json"
+)
+
+
+def test_recorded_subq_tool_results_become_responses_string_outputs():
+    """OpenCode Go's chat->Responses bridge rejected a recorded SubQ tool result with
+    ``input/18/output: must be string; must be array; must match a schema in anyOf``.
+    On the Responses path Hermes builds the output itself, so every tool result from
+    that request must preflight as a plain string (the shape the endpoint accepts)."""
+    fixture = json.loads(_SUBQ_400_FIXTURE.read_text())
+    tool_messages = [
+        message for message in fixture["messages"] if message["role"] == "tool"
+    ]
+    assert "input/18/output" in fixture["provenance"]["recorded_error"]
+
+    items = _chat_messages_to_responses_input(fixture["messages"])
+    preflighted = _preflight_codex_input_items(items)
+    outputs = [
+        item for item in preflighted if item["type"] == "function_call_output"
+    ]
+
+    assert [item["call_id"] for item in outputs] == [
+        message["tool_call_id"] for message in tool_messages
+    ]
+    assert [item["output"] for item in outputs] == [
+        message["content"] for message in tool_messages
+    ]
+    assert all(isinstance(item["output"], str) for item in outputs)
