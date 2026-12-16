@@ -2211,9 +2211,8 @@ def normalize_opencode_model_id(provider_id: Optional[str], model_id: Optional[s
 
 # Per-family (model-id prefix → api_mode) routing from OpenCode's published Zen/Go endpoint
 # tables, checked in order. GPT/Codex/Grok, Muse Spark and SubQ use /v1/responses (Muse Spark
-# 503s, and SubQ rejects tool results on chat/completions after the upstream's chat→Responses
-# conversion); Claude, MiniMax (Go), Union Alpha, and Qwen use /v1/messages;
-# everything else falls through to /v1/chat/completions.
+# 503s; SubQ rejects tool results on chat/completions); Claude, MiniMax (Go), Union Alpha and
+# Qwen use /v1/messages; everything else falls through to /v1/chat/completions.
 _OPENCODE_API_MODE_PREFIXES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
     "opencode-go": (
         (("gpt-", "grok-", "muse-spark", "subq"), "codex_responses"),
