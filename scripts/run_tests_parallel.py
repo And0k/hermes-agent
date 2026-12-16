@@ -1329,8 +1329,8 @@ def _summary_notes(
     return notes
 
 
-def main() -> int:
-    _make_stdio_glyph_safe()
+def _build_parser() -> argparse.ArgumentParser:
+    """Our flags and positional paths; pytest passthrough is split out in main()."""
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1450,6 +1450,12 @@ def main() -> int:
             "separator is passed through to each per-file pytest invocation."
         ),
     )
+    return parser
+
+
+def main() -> int:
+    _make_stdio_glyph_safe()
+    parser = _build_parser()
     # Split argv into "our flags + positional paths" vs "pytest passthrough".
     #
     # Two ways to pass args through to the per-file pytest invocation:
