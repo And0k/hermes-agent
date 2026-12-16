@@ -199,6 +199,15 @@ async def test_acp_keeps_the_model_when_a_consent_guard_cannot_be_asked():
 
 
 @pytest.mark.asyncio
+async def test_acp_keeps_the_model_when_the_editor_transport_is_lost():
+    """A closed connection rejects the permission request with ConnectionError: no answer means
+    no pick lands, and the transport failure is not an exception out of the model switch."""
+    editor = _UnhearingEditor(ConnectionError("Connection closed"))
+    assert await _confirmer(editor)(_guarded()) is False
+    assert editor.said == []
+
+
+@pytest.mark.asyncio
 async def test_acp_asks_nothing_inside_the_open_it_is_still_answering():
     """The measured defect: a question asked while the open's reply is still owed has no session to
     hang on and the client's handler throws. Inside the open the answer is "not now" — no card, and

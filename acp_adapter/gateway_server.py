@@ -718,7 +718,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                                session_id, exc, refusal.get('target_model'))
                 await self._say(self._editor_id(session_id), model_unconfirmed_text(refusal))
                 return True
-            except Exception as exc:
+            except (OSError, TimeoutError) as exc:
                 # A lost transport or a timeout: nothing says the editor is listening, so no pick lands.
                 logger.info("ACP model confirmation on %s not asked: %s", session_id, exc)
                 return False
