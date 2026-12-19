@@ -361,8 +361,43 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     "mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers]}
             info = snapshot.get("info") or await client.rpc("session.info", session_id=session_id)
             await self._request_live_reasoning(client, session_id)
-            return NewSessionResponse(session_id=session_id,
-                                      **await self._session_fields(session_id, info, session_id))
+            response = NewSessionResponse(session_id=session_id,
+                                          **await self._session_fields(session_id, info, session_id))
+        self._register_session(session_id)
+        return response
+
+    def _register_session(self, session_id):
+        """Report this session's thread to the door, off the open's path (``acp_adapter/door_registry``).
+
+        Fire-and-forget with a done-callback that logs the refusal: an open never waits on the
+        door, and a registration that failed is retried by the next open of the same session,
+        never by a timer. An editor that names no T3 thread has no pair to report.
+        """
+        from acp_adapter.answer_door import thread_id_from_env
+        from acp_adapter.door_registry import register
+        thread_id = thread_id_from_env()
+        if not thread_id or not session_id:
+            return
+        task = asyncio.get_running_loop().create_task(
+            asyncio.to_thread(register, session_id, thread_id))
+        self._background.add(task)
+        task.add_done_callback(self._registered)
+
+    def _registered(self, task):
+        """One line for the registration's outcome; the open answered long before this."""
+        self._background.discard(task)
+        if task.cancelled():
+            return
+        try:
+            outcome = task.result()
+        except Exception:
+            logger.debug("session registration ended without an answer", exc_info=True)
+            return
+        if outcome.ok:
+            logger.debug("session registration delivered over %s", outcome.transport)
+        else:
+            logger.debug("session registration refused over %s: %s", outcome.transport,
+                         outcome.reason)
 
     def _editor_id(self, session_id):
         return next((held for held, sid in self._aliases.items() if sid == session_id), session_id)
@@ -425,7 +460,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         if session_id != held_id:
             self._aliases[held_id] = session_id
         async with self._opening(session_id):
-            return await self._attached(client, session_id, held_id, cwd, mcp_servers)
+            fields = await self._attached(client, session_id, held_id, cwd, mcp_servers)
+        self._register_session(session_id)
+        return fields
 
     async def _attached(self, client, session_id, held_id, cwd, mcp_servers):
         """The open's body: attach, bind the editor's servers, replay the transcript, answer."""

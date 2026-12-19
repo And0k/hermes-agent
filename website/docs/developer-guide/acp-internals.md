@@ -19,6 +19,7 @@ Key implementation files:
 - `acp_adapter/auth.py`
 - `acp_adapter/turn_record.py`
 - `acp_adapter/answer_door.py`
+- `acp_adapter/door_registry.py`
 
 ## Boot flow
 
@@ -123,6 +124,31 @@ while a message written once survives the process.
   adapter code writes the T3 store; the door is the only writer.
 - The client itself is `acp_adapter/answer_door.py`: one call, one answer, no
   verb logic and no outbox.
+
+### The session registry
+
+T3 keeps its own provider-session uuid and the gateway answers a session's
+`session_id`, title and prompts; neither store holds the thread that owns the
+session. The adapter is the one process holding both ids, so every open reports
+the pair to the door with one `session_register` call
+(`acp_adapter/door_registry.py`) on the same loopback face as the answer:
+
+- After `session/new` returns, and after `session/load` / `session/resume`
+  adopts its snapshot. The call is fire-and-forget with a done-callback that
+  logs the refusal: no open ever waits on the door.
+- It is bounded by `acp.answer_door.timeout_s` (the answer door's own 3 s
+  default) and total: a refused, absent or slow door is a value with `ok`
+  false, never an exception, so the open still succeeds. A failed registration
+  is retried by the next open of the same session, never by a timer.
+- The door is the store: nothing is written under the Hermes home. A session
+  opened by two threads is recorded twice, never overwritten, because a fork
+  is a fact the door reports.
+- `acp.answer_door.register_sessions` (default `true`) is the switch an install
+  with no door turns off; an editor that names no thread (`T3CODE_THREAD_ID`
+  unset) sends nothing either way.
+
+The door's half of the property is the audit tree's (`warden_sessions.py`,
+`session_register` and `context` in `documentation/reference/warden.md`).
 
 ## Major components
 

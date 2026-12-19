@@ -59,6 +59,9 @@ class DoorSettings:
     url: str = DEFAULT_URL
     command: tuple[str, ...] = DEFAULT_COMMAND
     timeout_s: float = DEFAULT_TIMEOUT_S
+    # The session -> thread registry (``acp_adapter/door_registry.py``): an install with no
+    # door turns it off, and then an open sends nothing at all.
+    register_sessions: bool = True
 
 
 def thread_id_from_env() -> str:
@@ -77,7 +80,23 @@ def _settings_from(section) -> DoorSettings:
         timeout_s = DoorSettings.timeout_s
     return DoorSettings(url=str(section.get("url") or DEFAULT_URL).strip(),
                         command=tuple(str(part) for part in (command or ())),
-                        timeout_s=timeout_s if timeout_s > 0 else DEFAULT_TIMEOUT_S)
+                        timeout_s=timeout_s if timeout_s > 0 else DEFAULT_TIMEOUT_S,
+                        register_sessions=_flag(section.get("register_sessions"),
+                                                DoorSettings.register_sessions))
+
+
+def _flag(value, default) -> bool:
+    """A YAML boolean, or its usual spellings as a string; anything else is the default."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def door_settings() -> DoorSettings:
@@ -109,8 +128,8 @@ def _rpc(request_id, method, params=None) -> dict:
     return message
 
 
-def _answer(outcome_transport, response) -> DoorOutcome:
-    """The door's JSON-RPC answer as a delivery or a refusal (see ``warden.call``'s own answer)."""
+def door_answer(outcome_transport, response) -> DoorOutcome:
+    """The door's JSON-RPC answer as a delivery or a refusal; ``door_registry`` reads it too."""
     if not isinstance(response, dict):
         return DoorOutcome(False, outcome_transport, "malformed answer")
     if response.get("error") is not None:
@@ -211,7 +230,7 @@ class AnswerDoor:
             _http_rpc(self._url, _rpc(None, "notifications/initialized"), _remaining(deadline), session_id)
             response, _ = _http_rpc(self._url, _rpc(2, "tools/call", {
                 "name": _TOOL, "arguments": arguments}), _remaining(deadline), session_id)
-            return _answer(transport, response)
+            return door_answer(transport, response)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             return DoorOutcome(False, "http", _one_line(exc))
 
@@ -234,7 +253,7 @@ class AnswerDoor:
             except ValueError:
                 continue
             if isinstance(message, dict) and message.get("id") == 2:
-                return _answer("stdio", message)
+                return door_answer("stdio", message)
         return DoorOutcome(False, "stdio", _one_line(done.stderr) or "no answer from the door")
 
 
