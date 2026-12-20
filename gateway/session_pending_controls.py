@@ -60,6 +60,22 @@ class PendingControls:
                                not route.event.is_set() if prompt['kind'] == 'clarify' else
                                any(p['request_id'] == prompt_id for p in list_gateway_approvals(route)))})
 
+    def _drop(self, session_id, prompt_id, prompt):
+        """Remove a pending prompt and publish its settlement.
+
+        A clarify's agent thread blocks in ``clarify_gateway.wait_for_response`` with no
+        deadline of its own, so dropping the entry silently leaves the turn blocked for
+        good: the answer can never arrive after the entry is gone. Waking the waiter is
+        part of the drop, not of the answer path.
+        """
+        del self.pending[prompt_id]
+        self.remote_responders.pop(prompt_id, None)
+        self.events.publish(session_id, {'prompt_id': prompt_id,
+            'execution_generation': prompt['execution_generation']}, event_type=prompt['kind'] + '.settled')
+        if prompt['kind'] == 'clarify':
+            from tools.clarify_gateway import CANCELLED, resolve_gateway_clarify
+            resolve_gateway_clarify(prompt_id, CANCELLED)
+
     def snapshot(self, session_id, generation):
         with self.events.lock:
             for prompt_id, (route, prompt) in list(self.pending.items()):
@@ -67,15 +83,15 @@ class PendingControls:
                           (not route.event.is_set() if prompt['kind'] == 'clarify' else
                            any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))))
                 if prompt['execution_generation'] != generation or not active:
-                    del self.pending[prompt_id]
-                    self.remote_responders.pop(prompt_id, None)
-                    self.events.publish(session_id, {'prompt_id': prompt_id,
-                        'execution_generation': prompt['execution_generation']}, event_type=prompt['kind'] + '.settled')
+                    self._drop(session_id, prompt_id, prompt)
             return tuple(deepcopy(prompt) for _, prompt in self.pending.values())
 
     def respond(self, session_id, generation, prompt_id, response, *, kind="approval"):
         with self.events.lock:
-            self.snapshot(session_id, generation)
+            # The prompt id is unique and a pending entry has a live waiter, so an answer
+            # is matched to it before any generation pruning: a viewer that reattached
+            # under a newer generation still answers the question it was shown, instead
+            # of having the entry dropped out from under its answer.
             entry = self.pending.get(prompt_id)
             if entry is None:
                 return {'status': 'already_resolved', 'prompt_id': prompt_id}

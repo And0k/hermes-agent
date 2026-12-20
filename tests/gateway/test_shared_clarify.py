@@ -36,3 +36,37 @@ def test_expired_clarify_disappears_before_turn_settlement():
         assert controls.respond('owned-session', 1, entry.clarify_id, {'answer': 'a'}, kind='clarify')['status'] == 'already_resolved'
     finally:
         clarify_gateway.clear_session(entry.session_key)
+
+
+def test_a_pruned_clarify_wakes_its_waiter():
+    """A prompt dropped for a newer generation releases the agent thread instead of leaving
+    it blocked forever behind an entry nobody can answer any more."""
+    from gateway.session_events import SessionEvents
+    from gateway.session_pending_controls import PendingControls
+    from tools import clarify_gateway
+
+    controls = PendingControls(SessionEvents())
+    entry = clarify_gateway.register('owned-pruned-question', 'owned-pruned-route', 'Choose', ['a', 'b'])
+    try:
+        controls.register_clarify('owned-session', 1, entry)
+        assert controls.snapshot('owned-session', 2) == ()
+        assert clarify_gateway.wait_for_response(entry.clarify_id, timeout=5) == clarify_gateway.CANCELLED
+    finally:
+        clarify_gateway.clear_session(entry.session_key)
+
+
+def test_an_answer_under_a_newer_generation_is_not_lost():
+    """A viewer that reattached under a newer generation still answers the prompt it saw:
+    the answer is matched to the prompt id, not discarded by generation pruning."""
+    from gateway.session_events import SessionEvents
+    from gateway.session_pending_controls import PendingControls
+    from tools import clarify_gateway
+
+    controls = PendingControls(SessionEvents())
+    entry = clarify_gateway.register('owned-reattached-question', 'owned-reattached-route', 'Choose', ['a', 'b'])
+    try:
+        controls.register_clarify('owned-session', 1, entry)
+        assert controls.respond('owned-session', 5, entry.clarify_id, {'answer': 'a'}, kind='clarify')['status'] == 'resolved'
+        assert clarify_gateway.wait_for_response(entry.clarify_id, timeout=5) == 'a'
+    finally:
+        clarify_gateway.clear_session(entry.session_key)

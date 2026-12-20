@@ -215,6 +215,12 @@ retire the same prompt and emit `clarify.settled`; response text is not placed i
 control replay stream, although the normal clarify tool result becomes part of the
 conversation. Questions and choice labels use the existing display redactor.
 
+A prompt leaving the pending table settles the native waiter it was registered from,
+because a clarify wait carries no deadline of its own: an entry dropped for a newer
+generation (or for a waiter that is gone) without waking it would block the turn for
+good. An answer is matched to its prompt ID before that pruning, so a viewer that
+reattached under a newer generation still answers the question it was shown.
+
 Publication follows successful native card delivery. A failed native delivery does not
 create an actionable shared form. Ordinary approvals use the separate `approval.respond`
 permission path; sudo/secret prompts and durable control restoration after daemon restart
