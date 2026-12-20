@@ -91,6 +91,17 @@ def test_bootstrap_environment_isolates_owned_paths_without_mutating_caller(tmp_
     assert [key for key in mixed if key.upper() == "PNPM_CONFIG_STORE_DIR"] == ["pnpm_config_store_dir"]
 
 
+def test_local_desktop_cache_root_lives_in_the_user_cache(tmp_path):
+    from scripts.bundles.desktop_toolchain import default_cache_root
+
+    home = tmp_path / "home"
+    assert default_cache_root({"HOME": str(home)}) == (home / ".cache" / "hermes-desktop-inputs").resolve()
+    xdg = tmp_path / "xdg"
+    assert default_cache_root({"HOME": str(home), "XDG_CACHE_HOME": str(xdg)}) == \
+        (xdg / "hermes-desktop-inputs").resolve()
+    assert default_cache_root({"USERPROFILE": str(home)}) == (home / ".cache" / "hermes-desktop-inputs").resolve()
+
+
 def test_rust_sdists_build_outside_the_nested_uv_cache(tmp_path):
     # Windows link.exe has no long-path support: target/ inside uv's sdist entry
     # under the cache exceeded MAX_PATH (LNK1104) when obstore compiled cold.

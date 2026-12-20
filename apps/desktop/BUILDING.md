@@ -167,11 +167,14 @@ CI and local builds share the same split interface:
 
 ```sh
 python scripts/bundles/desktop.py --tag vX.Y.Z --variant bundled --prepare-only \
-  --work "$PWD/.build/desktop-job" --cache "$PWD/.cache/desktop-inputs"
+  --work "$PWD/.build/desktop-job" --cache "${XDG_CACHE_HOME:-$HOME/.cache}/hermes-desktop-inputs"
 python scripts/bundles/desktop.py --prepared "$PWD/.build/desktop-job/prepared.json"
 ```
 
-The displayed paths are the defaults. Use separate build-owned work/cache roots;
+The displayed paths are the defaults; `--cache` overrides the user-level cache.
+The cache lives outside the checkout so local downloads cannot trip
+`profile-archives`; an existing `.cache/desktop-inputs` in the checkout is
+reported as stale and left untouched. Use separate build-owned work/cache roots;
 do not pre-create the work directory. `prepared.json` is published after every
 provider succeeds and contains absolute paths for this job, not a portable cache.
 After relocation or a source/lock/tool change, prepare again. Consumption rejects

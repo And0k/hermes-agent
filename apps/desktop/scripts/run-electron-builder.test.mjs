@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
-import { builderNodeOptions, runElectronBuilder } from './run-electron-builder.mjs'
+import { builderNodeOptions, defaultCacheRoot, runElectronBuilder } from './run-electron-builder.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import { publishPackagingInputs } from './prepared-packaging.mjs'
@@ -38,12 +38,19 @@ test('source multiarch prepares isolated native and packaging inputs before each
   const calls = []
   const spawn = (_node, args) => { calls.push(args); return { status: 0 } }
   assert.equal(runElectronBuilder(['--mac', '--x64', '--arm64', '--dir'], { spawn }), 0)
+  const source = path.resolve(import.meta.dirname, '../../..')
+  const cache = defaultCacheRoot()
+  assert.equal(cache, path.join(cache), 'cache root is absolute')
+  assert.ok(!cache.startsWith(source + path.sep), 'cache root stays outside the checkout')
+  assert.equal(defaultCacheRoot({ HOME: '/home/u' }), path.resolve('/home/u/.cache/hermes-desktop-inputs'))
+  assert.equal(defaultCacheRoot({ HOME: '/home/u', XDG_CACHE_HOME: '/xdg' }), path.resolve('/xdg/hermes-desktop-inputs'))
   for (const arch of ['x64', 'arm64']) {
     const native = calls.find(args => args[0].endsWith('stage-native-deps.mjs') && args.includes(arch))
     assert.ok(native)
     assert.equal(native[native.indexOf('--platform') + 1], 'darwin')
     const prepare = calls.find(args => args[0].endsWith('prepare-packaging-tools.mjs') && args.includes(`darwin-${arch}`))
     assert.ok(prepare)
+    assert.equal(prepare[prepare.indexOf('--cache') + 1], path.join(cache, 'packager'))
     const strict = calls.find(args => args[0].endsWith('run-electron-builder.mjs') && args.includes(`--${arch}`))
     assert.ok(strict)
     assert.equal(strict[strict.indexOf('--prepared') + 1], path.join(prepare[prepare.indexOf('--out') + 1], 'prepared.json'))

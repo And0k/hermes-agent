@@ -15,6 +15,21 @@ import sys
 import uuid
 
 
+def default_cache_root(env: Mapping[str, str] | None = None) -> Path:
+    """User-level cache for local desktop builds, outside any source checkout.
+
+    Downloaded build archives inside the checkout trip the profile-archive
+    boundary check; CI passes --cache explicitly, local runs use this default.
+    """
+    environment = os.environ if env is None else env
+    if environment.get("XDG_CACHE_HOME"):
+        base = Path(environment["XDG_CACHE_HOME"])
+    else:
+        home = environment.get("HOME") or environment.get("USERPROFILE")
+        base = Path(home) / ".cache" if home else Path.home() / ".cache"
+    return (base / "hermes-desktop-inputs").resolve()
+
+
 _INSTALL_ENV = {
     "HERMES_INSTALL_ROOT", "HERMES_PAYLOAD_ROOT", "HERMES_PAYLOAD_TAG", "HERMES_BUILD_COMMIT",
     "HERMES_SITE", "HERMES_PYTHON", "HERMES_NODE", "HERMES_PROFILE", "HERMES_REAL_HOME",

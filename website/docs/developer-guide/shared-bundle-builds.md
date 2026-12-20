@@ -73,9 +73,16 @@ product compilation and packaging:
 
 ```sh
 python scripts/bundles/desktop.py --tag vX.Y.Z --variant bundled --prepare-only \
-  --work "$PWD/.build/desktop-job" --cache "$PWD/.cache/desktop-inputs"
+  --work "$PWD/.build/desktop-job" --cache "${XDG_CACHE_HOME:-$HOME/.cache}/hermes-desktop-inputs"
 python scripts/bundles/desktop.py --prepared "$PWD/.build/desktop-job/prepared.json"
 ```
+
+The cache default is the user-level `hermes-desktop-inputs` directory, outside
+the checkout, so local downloads do not trip the profile-archive boundary check;
+`--cache` overrides it, and release workflows keep passing their workspace cache
+explicitly. An existing in-checkout `.cache/desktop-inputs` is never reused or
+deleted: the build reports it as stale, prints that it was left in place, and
+names the cache root it uses instead.
 
 `--work` and `--cache` are separate, build-owned directories. Preparation claims
 the work directory itself; do not create it beforehand. It writes `prepared.json`

@@ -27,16 +27,19 @@ all-products dispatcher, or cross-platform Python environment.
 
 ```sh
 python scripts/bundles/desktop.py --tag vX.Y.Z --variant bundled --prepare-only \
-  --work "$PWD/.build/desktop-job" --cache "$PWD/.cache/desktop-inputs"
+  --work "$PWD/.build/desktop-job" --cache "${XDG_CACHE_HOME:-$HOME/.cache}/hermes-desktop-inputs"
 python scripts/bundles/desktop.py --prepared "$PWD/.build/desktop-job/prepared.json"
 ```
 
 Start from a clean checkout at that tag (or use `--commit FULL_SHA`). A host
 Python and Git bootstrap preparation; PM selects the pinned tools. Native
 compiler/SDK prerequisites are still platform-specific. Omitting `--prepare-only`
-runs both phases. Defaults use the same `.build/desktop-job` and
-`.cache/desktop-inputs` roots. Do not pre-create the work directory: preparation
-claims it and publishes its job-local path selection only after success.
+runs both phases. Defaults use `.build/desktop-job` and the user-level
+`${XDG_CACHE_HOME:-$HOME/.cache}/hermes-desktop-inputs`; `--cache` overrides the
+latter. A checkout's old `.cache/desktop-inputs` is not reused or deleted: the
+build reports it as stale and prints the cache root it uses. Do not pre-create
+the work directory: preparation claims it and publishes its job-local path
+selection only after success.
 
 Preparation covers the exact workspace union, icon Python environment, runtime
 and independent PM dependencies, Electron-native bindings, Electron archive and

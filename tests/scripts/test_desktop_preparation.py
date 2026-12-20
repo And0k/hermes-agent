@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,6 +163,21 @@ def test_prepared_paths_cannot_escape_their_owned_roots(tmp_path):
     with pytest.raises(ValueError, match="outside|owned"):
         PreparedDesktop.record(request, python=external, node=external, icon_python=external,
                                native=external, packager=external, payload=None, native_toolchain="fixture-toolchain")
+
+
+def test_stale_in_checkout_cache_is_reported_and_left_in_place(tmp_path, capsys):
+    from scripts.bundles.desktop import _report_cache
+
+    source, cache = tmp_path / "source", tmp_path / "cache"
+    legacy = source / ".cache/desktop-inputs"
+    legacy.mkdir(parents=True)
+    marker = legacy / "old.tar.gz"
+    marker.write_bytes(b"stale")
+    _report_cache(SimpleNamespace(source=source, cache=cache))
+    captured = capsys.readouterr()
+    assert str(cache) in captured.out
+    assert "stale" in captured.err and str(legacy) in captured.err and str(cache) in captured.err
+    assert marker.read_bytes() == b"stale"
 
 
 def test_prepared_cli_rejects_missing_result_without_provisioning(tmp_path):

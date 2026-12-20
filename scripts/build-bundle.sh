@@ -50,7 +50,7 @@ export CSC_IDENTITY_AUTO_DISCOVERY=false
 
 # --clean removes the previous outputs after the driver holds the checkout lock, so a
 # second invocation cannot delete the files of a build that is still running.
-# .cache stays: it holds downloaded tools and is safe to reuse.
+# Downloads stay in the user cache (${XDG_CACHE_HOME:-$HOME/.cache}/hermes-desktop-inputs).
 echo "build-bundle: building $commit ($variant)"
 "$python" scripts/bundles/desktop.py --commit "$commit" --variant "$variant" --clean ${1+-- "$@"}
 

@@ -1,5 +1,6 @@
 // Source convenience prepares first; --prepared only admits and consumes files.
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -87,6 +88,18 @@ function toolsetArguments(inputs) {
 }
 
 /**
+ * User-level download cache for local source builds. Keep it outside the
+ * checkout: profile-archives rejects tar archives anywhere in the tree.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function defaultCacheRoot(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || os.homedir()
+  const base = env.XDG_CACHE_HOME || path.join(home, '.cache')
+  return path.resolve(path.join(base, 'hermes-desktop-inputs'))
+}
+
+/**
  * Prepare one isolated input set per source target; the strict child cannot acquire.
  * @param {string[]} args
  * @param {string | undefined} nativeDeps
@@ -98,6 +111,13 @@ function runSourceBuilds(args, nativeDeps, spawn) {
   const requested = [...new Set(args.filter(arg => architectures.includes(arg)))]
   if (requested.includes('--universal')) throw new Error('No prepared universal native payload; use --x64 --arm64 for separate packages')
   if (nativeDeps && requested.length > 1) throw new Error('--native-deps selects one architecture, not multiple source targets')
+  const cache = defaultCacheRoot()
+  console.log(`desktop: cache root ${cache}`)
+  const legacy = path.join(source, '.cache/desktop-inputs')
+  if (legacy !== cache && fs.existsSync(legacy)) {
+    console.error(`desktop: ignoring stale in-checkout cache ${legacy} (left in place; delete it yourself). ` +
+      `The build uses ${cache}`)
+  }
   const env = { ...process.env, NODE_OPTIONS: builderNodeOptions() }
   for (const flag of requested.length ? requested : [`--${process.arch}`]) {
     const arch = flag.slice(2)
@@ -110,7 +130,7 @@ function runSourceBuilds(args, nativeDeps, spawn) {
         '--out', native, '--platform', platform, '--arch', arch])
     }
     commands.push([path.join(import.meta.dirname, 'prepare-packaging-tools.mjs'),
-      '--source', source, '--out', out, '--target', target, '--cache', path.join(source, '.cache/desktop-inputs/packager'),
+      '--source', source, '--out', out, '--target', target, '--cache', path.join(cache, 'packager'),
       ...sourceFormats(args).flatMap(format => ['--format', format])])
     commands.push([path.join(import.meta.dirname, 'run-electron-builder.mjs'),
       '--prepared', path.join(out, 'prepared.json'), '--native-deps', native,

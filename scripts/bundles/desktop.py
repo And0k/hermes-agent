@@ -65,13 +65,28 @@ def pnpm_command(node: str) -> list[str]:
     return [node, str(ROOT / "scripts/build/node-deps.mjs"), "--pnpm"]
 
 
+def _default_cache() -> Path:
+    from scripts.bundles.desktop_toolchain import default_cache_root
+
+    return default_cache_root()
+
+
+def _report_cache(request) -> None:
+    print(f"desktop: cache root {request.cache}", flush=True)
+    legacy = request.source / ".cache/desktop-inputs"
+    if legacy.exists() and legacy.resolve() != request.cache.resolve():
+        print(f"desktop: ignoring stale in-checkout cache {legacy} (left in place; delete it yourself). "
+              f"The build uses {request.cache}", file=sys.stderr, flush=True)
+
+
 def build(repo: Path, tag: str | None, variant: str, builder_args: list[str],
           commit_build: str | None = None) -> None:
     from scripts.bundles.desktop_prepare import BuildRequest, prepare
     from scripts.releases.bundle_env import decode
     request = BuildRequest.create(repo, tag=tag, commit=commit_build, variant=variant,
-                                  work=repo / ".build/desktop-job", cache=repo / ".cache/desktop-inputs",
+                                  work=repo / ".build/desktop-job", cache=_default_cache(),
                                   bundle_env=decode(os.environ.get("HERMES_BUNDLE_ENV_JSON", "")))
+    _report_cache(request)
     build_prepared(prepare(request), builder_args)
 
 
@@ -177,13 +192,14 @@ def main() -> None:
             request = BuildRequest.create(args.repo, tag=args.tag, commit=args.commit_build,
                                           variant=args.variant or "bundled",
                                           work=args.work or args.repo / ".build/desktop-job",
-                                          cache=args.cache or args.repo / ".cache/desktop-inputs",
+                                          cache=args.cache or _default_cache(),
                                           bundle_env=decode(os.environ.get("HERMES_BUNDLE_ENV_JSON", "")),
                                           channel_request=json.loads(args.channel_request.read_text(encoding="utf-8-sig"))
                                           if args.channel_request else None,
                                           release_commit=args.release_commit)
             if args.prepare_only and builder_args:
                 parser.error("builder arguments belong to the build phase")
+            _report_cache(request)
             result = prepare(request, clean=args.clean)
             if args.prepare_only:
                 print(result)
