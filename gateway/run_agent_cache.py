@@ -522,6 +522,13 @@ class GatewayAgentCacheMixin:
             with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
                                  session_key, exc_info=True):
                 request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+            # A clarify prompt carries no deadline of its own and only polls the per-thread
+            # interrupt bit; settling the session's pending prompts wakes its waiter directly,
+            # so a Stop always ends the question it owns.
+            with _log_suppressed(logging.WARNING, "Failed to clear pending clarify prompts for %s; continuing",
+                                 session_key, exc_info=True):
+                from tools.clarify_gateway import clear_session
+                clear_session(session_key)
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
         # Bump the generation BEFORE scheduling the reap thread and capture the post-bump value:

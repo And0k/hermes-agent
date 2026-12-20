@@ -1009,6 +1009,11 @@ class SessionAuthority:
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
+        # A clarify prompt has no deadline of its own: its waiter polls the per-thread interrupt
+        # bit, which a reused agent or a not-yet-adopted execution thread may never carry. The
+        # Stop owns the question, so settle it here too, by the session the prompt was asked in.
+        from tools import clarify_gateway
+        clarify_gateway.clear_session(live.route)
         return self._handle(ref)
 
     def _classic_turn_holds(self, route):

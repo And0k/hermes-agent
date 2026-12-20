@@ -221,6 +221,11 @@ generation (or for a waiter that is gone) without waking it would block the turn
 good. An answer is matched to its prompt ID before that pruning, so a viewer that
 reattached under a newer generation still answers the question it was shown.
 
+A Stop settles the session's pending clarify prompts as well, for the same reason: the
+waiter only polls a per-thread interrupt bit, and an agent adopted late or reused from
+an earlier turn may never carry it on the thread that waits. The prompt is withdrawn as
+cancelled, so the blocked turn ends instead of sitting out a wait nobody can answer.
+
 Publication follows successful native card delivery. A failed native delivery does not
 create an actionable shared form. Ordinary approvals use the separate `approval.respond`
 permission path; sudo/secret prompts and durable control restoration after daemon restart
