@@ -137,8 +137,11 @@ the pair to the door with one `session_register` call
   adopts its snapshot. The call is fire-and-forget with a done-callback that
   logs the refusal: no open ever waits on the door.
 - It is bounded by `acp.answer_door.timeout_s` (the answer door's own 3 s
-  default) and total: a refused, absent or slow door is a value with `ok`
-  false, never an exception, so the open still succeeds. A failed registration
+  default) and total: a refused, absent or slow door is a `DoorOutcome` with
+  `delivered` false, never an exception, so the open still succeeds. The call
+  is one POST without the `initialize` handshake the answer door performs: the
+  warden's face answers a stateless `tools/call`, and `door_call` is where that
+  policy is decided for both. A failed registration
   is retried by the next open of the same session, never by a timer.
 - The door is the store: nothing is written under the Hermes home. A session
   opened by two threads is recorded twice, never overwritten, because a fork

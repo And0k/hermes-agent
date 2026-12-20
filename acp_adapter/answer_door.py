@@ -13,6 +13,7 @@ a turn must never end without its answer in one of the two places.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import os
@@ -86,17 +87,8 @@ def _settings_from(section) -> DoorSettings:
 
 
 def _flag(value, default) -> bool:
-    """A YAML boolean, or its usual spellings as a string; anything else is the default."""
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in ("1", "true", "yes", "on"):
-        return True
-    if text in ("0", "false", "no", "off"):
-        return False
-    return default
+    """A YAML boolean; anything else (unset, a string) is the default."""
+    return value if isinstance(value, bool) else default
 
 
 def door_settings() -> DoorSettings:
@@ -114,7 +106,7 @@ def door_settings() -> DoorSettings:
         return DoorSettings()
 
 
-def _one_line(value, limit=200) -> str:
+def one_line(value, limit=200) -> str:
     text = " ".join(str(value).split())
     return text if len(text) <= limit else text[:limit].rstrip(" ,;:.") + " ..."
 
@@ -133,12 +125,12 @@ def door_answer(outcome_transport, response) -> DoorOutcome:
     if not isinstance(response, dict):
         return DoorOutcome(False, outcome_transport, "malformed answer")
     if response.get("error") is not None:
-        return DoorOutcome(False, outcome_transport, _one_line(response["error"]))
+        return DoorOutcome(False, outcome_transport, one_line(response["error"]))
     result = response.get("result") or {}
     blocks = result.get("content") if isinstance(result, dict) else None
     text = "".join(block.get("text") or "" for block in blocks or [] if isinstance(block, dict))
     if result.get("isError") is True:
-        return DoorOutcome(False, outcome_transport, _one_line(text) or "refused")
+        return DoorOutcome(False, outcome_transport, one_line(text) or "refused")
     try:
         answer = json.loads(text) if text.strip() else {}
     except ValueError:
@@ -146,7 +138,7 @@ def door_answer(outcome_transport, response) -> DoorOutcome:
         return DoorOutcome(True, outcome_transport)
     if isinstance(answer, dict) and answer.get("ok") is False:
         return DoorOutcome(False, outcome_transport,
-                           _one_line(answer.get("error") or answer.get("refused") or "refused"))
+                           one_line(answer.get("error") or answer.get("refused") or "refused"))
     return DoorOutcome(True, outcome_transport)
 
 
@@ -169,6 +161,34 @@ def _http_rpc(url, message, timeout, session_id=None) -> tuple[dict, str]:
                                      headers=headers, method="POST")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return _json_rpc_body(response.read()), response.headers.get("Mcp-Session-Id") or ""
+
+
+def door_call(url, tool, arguments, timeout, *, handshake=True) -> DoorOutcome:
+    """One MCP ``tools/call`` over the door's HTTP face, bounded by ``timeout``; never raises.
+
+    The handshake is this function's policy, decided once for both callers: ``hermes-audit-warden
+    mcp`` answers ``tools/call`` without a session (``warden_mcp.answer_message`` is stateless),
+    so a caller that needs one call passes ``handshake=False``; the answer door asks first, as it
+    always has. Every transport failure, including a body that dies mid-read, is a refusal.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        session_id = ""
+        if handshake:
+            initialized, session_id = _http_rpc(url, _rpc(1, "initialize", {
+                "protocolVersion": _PROTOCOL_VERSION, "capabilities": {},
+                "clientInfo": {"name": "hermes-agent", "version": "acp-answer-door"},
+            }), _remaining(deadline))
+            if initialized.get("error") is not None:
+                return DoorOutcome(False, "http", one_line(initialized["error"]))
+            _http_rpc(url, _rpc(None, "notifications/initialized"), _remaining(deadline), session_id)
+        response, _ = _http_rpc(url, _rpc(2, "tools/call", {"name": tool, "arguments": arguments}),
+                               _remaining(deadline), session_id)
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        return DoorOutcome(False, "http", one_line(exc))
+    if not response:
+        return DoorOutcome(False, "http", "empty answer")
+    return door_answer("http", response)
 
 
 class AnswerDoor:
@@ -200,13 +220,13 @@ class AnswerDoor:
         except Exception as exc:  # the door never fails the turn: every failure is a fallback
             logger.debug("answer door call for %s ended without an answer: %s", thread_id, exc,
                          exc_info=True)
-            return DoorOutcome(False, "none", _one_line(exc))
+            return DoorOutcome(False, "none", one_line(exc))
 
     def _deliver(self, arguments) -> DoorOutcome:
         deadline = time.monotonic() + self._timeout_s
         failure = DoorOutcome(False, "none", "no transport configured")
         if self._url:
-            failure = self._over_http(arguments, deadline)
+            failure = door_call(self._url, _TOOL, arguments, _remaining(deadline))
             if failure.delivered:
                 return failure
         if self._command:
@@ -216,23 +236,6 @@ class AnswerDoor:
             if outcome.reason:
                 failure = outcome
         return failure
-
-    def _over_http(self, arguments, deadline) -> DoorOutcome:
-        """The endpoint, each step bounded by what is left of the call's one deadline."""
-        try:
-            transport = "http"
-            initialized, session_id = _http_rpc(self._url, _rpc(1, "initialize", {
-                "protocolVersion": _PROTOCOL_VERSION, "capabilities": {},
-                "clientInfo": {"name": "hermes-agent", "version": "acp-answer-door"},
-            }), _remaining(deadline))
-            if initialized.get("error") is not None:
-                return DoorOutcome(False, transport, _one_line(initialized["error"]))
-            _http_rpc(self._url, _rpc(None, "notifications/initialized"), _remaining(deadline), session_id)
-            response, _ = _http_rpc(self._url, _rpc(2, "tools/call", {
-                "name": _TOOL, "arguments": arguments}), _remaining(deadline), session_id)
-            return door_answer(transport, response)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            return DoorOutcome(False, "http", _one_line(exc))
 
     def _over_stdio(self, arguments, timeout) -> DoorOutcome:
         payload = "\n".join(json.dumps(message) for message in (
@@ -246,7 +249,7 @@ class AnswerDoor:
                                   text=True, encoding="utf-8", errors="replace",
                                   timeout=timeout, check=False)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            return DoorOutcome(False, "stdio", _one_line(exc))
+            return DoorOutcome(False, "stdio", one_line(exc))
         for line in (done.stdout or "").splitlines():
             try:
                 message = json.loads(line)
@@ -254,7 +257,7 @@ class AnswerDoor:
                 continue
             if isinstance(message, dict) and message.get("id") == 2:
                 return door_answer("stdio", message)
-        return DoorOutcome(False, "stdio", _one_line(done.stderr) or "no answer from the door")
+        return DoorOutcome(False, "stdio", one_line(done.stderr) or "no answer from the door")
 
 
 def _remaining(deadline) -> float:

@@ -26,6 +26,7 @@ class RegistryDoor:
         self.calls = []
         self.refuse = refuse
         self.delay = delay
+        self.taken = threading.Event()  # the request arrived, before any delay
         handler = self._handler()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True  # an abandoned slow answer must not hold the test up
@@ -52,6 +53,7 @@ class RegistryDoor:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 server.calls.append(body)
+                server.taken.set()
                 if server.delay:
                     # health: allow HX013 -- the slow answer is the behaviour under test
                     time.sleep(server.delay)
@@ -172,7 +174,7 @@ async def test_a_refused_door_leaves_the_open_successful_and_logs_one_line(tmp_p
 async def test_a_slow_door_is_abandoned_at_the_deadline(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("T3CODE_THREAD_ID", THREAD)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    door = RegistryDoor(delay=1.5)
+    door = RegistryDoor(delay=3.0)
     try:
         _door_config(tmp_path, door.url, timeout_s=0.2)
         agent = _agent(tmp_path, [])
@@ -181,7 +183,10 @@ async def test_a_slow_door_is_abandoned_at_the_deadline(tmp_path, monkeypatch, c
             response = await agent.new_session(cwd=str(tmp_path))
             await settle(agent)
             elapsed = time.monotonic() - started
-        assert elapsed < 1.2
+        # The repo's floor for a wall-clock bound is 2 s, well under the door's 3 s delay:
+        # a loaded runner cannot fail this while the behaviour is right.
+        assert door.taken.is_set()
+        assert elapsed < 2.0
         assert response.session_id == "s"
         refusals = [record for record in caplog.records
                     if record.name == "acp_adapter.gateway_server"

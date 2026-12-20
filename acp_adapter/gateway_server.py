@@ -393,7 +393,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         except Exception:
             logger.debug("session registration ended without an answer", exc_info=True)
             return
-        if outcome.ok:
+        if outcome.delivered:
             logger.debug("session registration delivered over %s", outcome.transport)
         else:
             logger.debug("session registration refused over %s: %s", outcome.transport,
