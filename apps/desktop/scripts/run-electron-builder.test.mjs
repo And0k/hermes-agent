@@ -40,7 +40,7 @@ test('source multiarch prepares isolated native and packaging inputs before each
   assert.equal(runElectronBuilder(['--mac', '--x64', '--arm64', '--dir'], { spawn }), 0)
   const source = path.resolve(import.meta.dirname, '../../..')
   const cache = defaultCacheRoot()
-  assert.equal(cache, path.join(cache), 'cache root is absolute')
+  assert.ok(path.isAbsolute(cache), 'cache root is absolute')
   assert.ok(!cache.startsWith(source + path.sep), 'cache root stays outside the checkout')
   assert.equal(defaultCacheRoot({ HOME: '/home/u' }), path.resolve('/home/u/.cache/hermes-desktop-inputs'))
   assert.equal(defaultCacheRoot({ HOME: '/home/u', XDG_CACHE_HOME: '/xdg' }), path.resolve('/xdg/hermes-desktop-inputs'))
@@ -61,7 +61,6 @@ test('source multiarch prepares isolated native and packaging inputs before each
   assert.notEqual(calls[0][calls[0].indexOf('--out') + 1], calls[3][calls[3].indexOf('--out') + 1])
   // Each per-target native dir is one stage-native-deps.mjs may publish: its product guard admits
   // only generated homes in the tree (an arch flag on a source build failed there before staging).
-  const source = path.resolve(import.meta.dirname, '../../..')
   for (const call of calls.filter(args => args[0].endsWith('stage-native-deps.mjs'))) {
     const out = call[call.indexOf('--out') + 1]
     assert.doesNotThrow(() => productOutput(source, out, ['node_modules', 'apps/desktop/node_modules', 'apps/desktop/src', 'apps/desktop/electron']), out)

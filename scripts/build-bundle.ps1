@@ -67,15 +67,6 @@ function Find-Python {
   Fail 'needs Python 3.11+ on PATH (or pass -Python).'
 }
 
-# Local downloads stay outside the checkout: profile-archives rejects archives in the tree.
-function Get-DefaultDesktopCache {
-  if ($env:XDG_CACHE_HOME) { $base = $env:XDG_CACHE_HOME }
-  elseif ($env:HOME) { $base = Join-Path $env:HOME '.cache' }
-  elseif ($env:USERPROFILE) { $base = Join-Path $env:USERPROFILE '.cache' }
-  else { $base = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cache' }
-  return [System.IO.Path]::GetFullPath((Join-Path $base 'hermes-desktop-inputs'))
-}
-
 function Git-Lines {
   $lines = & git @args
   if ($LASTEXITCODE) { Fail "git $($args -join ' ') failed" }
@@ -152,7 +143,7 @@ try {
     # Prepare as bundled, then package as store from that preparation, as CI does.
     $work = Join-Path $Repo '.build\desktop-job'
     & $py scripts/bundles/desktop.py --tag "v$version" --release-commit $sha --variant bundled --prepare-only `
-      --work $work --cache (Get-DefaultDesktopCache) --clean
+      --work $work --clean
     if ($LASTEXITCODE) { Fail "preparation failed (exit $LASTEXITCODE)" }
     & $py scripts/bundles/desktop.py --prepared (Join-Path $work 'prepared.json') --variant store
     if ($LASTEXITCODE) { Fail "Store packaging failed (exit $LASTEXITCODE)" }
