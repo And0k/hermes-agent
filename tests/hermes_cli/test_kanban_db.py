@@ -15,6 +15,7 @@ import pytest
 
 import sqlite_support
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_boards as kbb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
@@ -2034,3 +2035,40 @@ def test_a_minute_is_free_again_once_its_card_is_gone(kanban_home, monkeypatch):
         conn.execute("DELETE FROM tasks WHERE id = ?", (first,))
         again = kb.create_task(conn, title="again", assignee="a")
     assert again == _expected_id(fixed)
+
+
+def test_a_minute_taken_on_another_board_steps_too(kanban_home, monkeypatch):
+    """The walk spans boards: one board's minute is not reissued by another.
+
+    An id is the creation minute and every board shares one log reader, so a
+    second board creating in the same minute must step past the first board's
+    id instead of issuing a duplicate.
+    """
+    fixed = 1_800_000_000.0
+    monkeypatch.setattr(kb.time, "time", lambda: fixed)
+    kbb.create_board("one")
+    kbb.create_board("two")
+    with kbc.connect(board="one") as conn:
+        first = kb.create_task(conn, title="first", assignee="a")
+    with kbc.connect(board="two") as conn:
+        second = kb.create_task(conn, title="second", assignee="a")
+    assert first == _expected_id(fixed)
+    assert second == _expected_id(fixed + 60)
+
+
+def test_a_board_without_a_tasks_table_does_not_exhaust_the_walk(kanban_home, monkeypatch):
+    """A husk that cannot hold cards is skipped, not read as holding every id.
+
+    An archived board directory may keep a database with no tasks table; if it
+    counted as taken, every candidate minute would look used and creation
+    would fail after the whole walk.
+    """
+    fixed = 1_800_000_000.0
+    monkeypatch.setattr(kb.time, "time", lambda: fixed)
+    kbb.create_board("one")
+    husk = kb.boards_root() / "_archived"
+    husk.mkdir(parents=True)
+    sqlite3.connect(husk / "kanban.db").close()
+    with kbc.connect(board="one") as conn:
+        created = kb.create_task(conn, title="first", assignee="a")
+    assert created == _expected_id(fixed)

@@ -984,8 +984,8 @@ CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_
 # --- ID generation ---
 
 # A card id is the local minute the card was created in, ``t_MMddHHmm``: the id
-# reads as a date and sorts by creation time. Two cards made in that minute step
-# to the next free one; a day of stepping always finds a gap.
+# reads as a date and sorts by creation time. A minute any board already issued
+# steps to the next free one; a day of stepping always finds a gap.
 ID_MINUTES = 1440
 
 
@@ -994,17 +994,67 @@ def _new_task_id(when=None) -> str:
     return "t_" + time.strftime("%m%d%H%M", time.localtime(when))
 
 
+def _board_db_paths() -> list[Path]:
+    """Every board's ``kanban.db``: the default board and each named board."""
+    paths = [kanban_home() / "kanban.db"]
+    root = boards_root()
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if child.is_dir():
+                paths.append(child / "kanban.db")
+    return paths
+
+
+def _id_taken_elsewhere(candidate: str, own: Optional[Path]) -> bool:
+    """Whether a board other than ``own`` already issued ``candidate``.
+
+    An id is the creation minute and every board shares one log reader, so an
+    id must be unique across boards, not only inside the one that writes it. A
+    board that is busy counts as holding the id: stepping a minute is cheap,
+    issuing a duplicate is not. A board that cannot hold cards at all (an
+    archived husk with no tasks table) is skipped, since it issued nothing.
+    """
+    from agent.delegation_context import kanban_path_is_fenced
+
+    for path in _board_db_paths():
+        if own is not None and path.resolve() == own.resolve():
+            continue
+        if not path.is_file() or kanban_path_is_fenced(path):
+            continue
+        try:
+            con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro",
+                                  uri=True, timeout=1)
+        except sqlite3.Error:
+            continue
+        try:
+            if con.execute("SELECT 1 FROM tasks WHERE id = ?",
+                           (candidate,)).fetchone() is not None:
+                return True
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                return True
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
+    return False
+
+
 def _free_task_id(conn: sqlite3.Connection, when) -> str:
-    """The first minute at or after ``when`` whose card id is unused.
+    """The first minute at or after ``when`` whose card id is unused anywhere.
 
     Called inside the write transaction, so the check and the insert see one
     state: a minute is taken by the row that lands, not by the id that was
-    computed.
+    computed. The other boards are read from their files, since each board is
+    its own database and only this one is under the write lock.
     """
+    own = next((Path(row[2]) for row in conn.execute("PRAGMA database_list")
+                if row[1] == "main" and row[2]), None)
     minute = int(when)
     for _ in range(ID_MINUTES):
         candidate = _new_task_id(minute)
-        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (candidate,)).fetchone() is None:
+        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (candidate,)).fetchone() is None \
+                and not _id_taken_elsewhere(candidate, own):
             return candidate
         minute += 60
     raise RuntimeError(
