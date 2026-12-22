@@ -60,13 +60,22 @@ def noted_completion(row):
     return _noted_descriptor(row) is not None
 
 
-def _closed_by_user(authority, session_id):
+# The end reasons a local client sends when the user themselves ends the chat: the classic CLI's
+# exit, /new, /resume and /branch; Ink's /new or resume switch, its close and its exit. Anything
+# else a row carries - an ACP disconnect, an idle timeout, an LRU evict, a websocket drop, an
+# orphan reap, an agent close - is the runtime going away, not the user ending the work.
+USER_CLOSE_REASONS = frozenset({'cli_close', 'new_session', 'resumed_other', 'branched',
+                               'tui_close', 'tui_shutdown'})
+
+
+def _ended_by_user(authority, session_id):
     """The user ended this chat's work: exit or /new refused its dispatches (``refuse_for_session``,
     held in memory), its close is still pending in ``pending_closes`` (re-armed from the store after a
-    restart, while its FIFO is busy), or its row ended for a reason recovery does not resume (which
-    outlives a restart). An orphan reap (the last viewer vanished) and an agent close are not the user's.
-    A wake in a closed chat would also run its re-dispatched child inside the wake turn, refused the
-    background."""
+    restart, while its FIFO is busy), or its row ended with a reason only a user's close sends
+    (``USER_CLOSE_REASONS``, which outlives a restart). A runtime end - an ACP disconnect, an idle
+    timeout, an evict, a dropped socket, an orphan reap, an agent close - leaves the work resumable,
+    so a result may still wake it. A wake in a chat the user ended would also run its re-dispatched
+    child inside the wake turn, refused the background."""
     from tools.async_delegation import refused_for_session
     from gateway.session_viewer_close import ORPHAN_REASONS, _physical_target
     # A close still pending (its FIFO was busy) outlives a restart in ``pending_closes``; the refusal does not.
@@ -75,19 +84,18 @@ def _closed_by_user(authority, session_id):
             pending is not None and pending.reason not in ORPHAN_REASONS):
         return True
     from gateway.session_persistence import authority_persistence
-    from persistence.conversation.sessions import RECOVERABLE_END_REASONS
     row = authority_persistence(authority).sessions.get(_physical_target(authority, session_id))
-    return row is not None and bool(row.ended_at) and row.end_reason not in RECOVERABLE_END_REASONS
+    return row is not None and bool(row.ended_at) and row.end_reason in USER_CLOSE_REASONS
 
 
 def _wakes_unviewed_parent(authority, session_id, live, descriptor):
     """A result the parent carries on from (``resumes_parent``) or a failed async delegation
     (``wakes_parent``) with no viewer attached: the parent dispatched that work and is waiting on it,
     so it runs as the parent's turn instead of stalling until a human returns. Not in a chat the user
-    closed (``_closed_by_user``); a failed delegation not past ``UNATTENDED_WAKE_LIMIT`` (a process
+    ended (``_ended_by_user``); a failed delegation not past ``UNATTENDED_WAKE_LIMIT`` (a process
     exit is a resume whatever its exit code)."""
     failed = descriptor.get('wakes_parent')
-    if not (failed or descriptor.get('resumes_parent')) or _closed_by_user(authority, session_id):
+    if not (failed or descriptor.get('resumes_parent')) or _ended_by_user(authority, session_id):
         return False
     if not failed:
         return True
