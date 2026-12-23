@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from agent.completion_notices.rendering import heartbeat_output_tail
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 # The floor exists so a model cannot turn it into a 5-second poll; the output slice is capped
 # like a completion notice.
@@ -98,6 +98,6 @@ class ProcessHeartbeatMixin:
             "started_at": session.started_at,
         }
         # Lazy: the redactor lives beside the registry that dispatches these events.
-        from tools.process_registry import _redact_process_result
+        from terminal_backends.process_registry import _redact_process_result
         _redact_process_result(notification)
         self.completion_queue.put(notification)

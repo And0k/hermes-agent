@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from tools import process_registry_scope_sweep as sweep
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 pytestmark = pytest.mark.platforms("linux")
 

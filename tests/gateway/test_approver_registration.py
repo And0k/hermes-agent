@@ -16,7 +16,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle
-from tools.approval_context import attached_approver, set_turn_authority
+from approval.context import attached_approver, set_turn_authority
 
 
 @pytest.fixture(autouse=True)

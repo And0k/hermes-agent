@@ -107,8 +107,8 @@ async def test_editor_edit_is_held_until_the_viewer_answers_once(tmp_path):
     from model_tools import handle_function_call
     from gateway.session_events import SessionEvents
     from gateway.session_pending_controls import PendingControls
-    from tools.approval import register_gateway_notify, unregister_gateway_notify
-    from tools.approval_context import (
+    from approval.gate import register_gateway_notify, unregister_gateway_notify
+    from approval.context import (
         reset_current_session_key, set_current_session_key, set_turn_authority,
     )
 

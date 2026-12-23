@@ -93,7 +93,7 @@ def _records(registry) -> dict[str, _Record]:
     predecessor did (and for the other interpreters on this home). The record carries the pid its
     scope was spawned for — an entry without one is not evidence that anything is dead.
     """
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
 
     records: dict[str, _Record] = {}
     with registry._lock:
@@ -232,7 +232,7 @@ def sweep_orphan_scopes(registry, proc_root: str = "/proc") -> list[str]:
     Called once per gateway start. Each stop goes by unit name and writes one line carrying the pid
     and the reason, so a collected scope is visible in the log and a left one says why it stayed.
     """
-    from tools.process_registry import _stop_systemd_unit
+    from terminal_backends.process_registry import _stop_systemd_unit
 
     units = _listed_units()
     if not units:

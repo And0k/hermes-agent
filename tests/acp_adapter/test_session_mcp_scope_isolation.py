@@ -17,9 +17,9 @@ import pytest
 from gateway.session_local_mcp import _borrowed, _server_names, session_scope
 from tests.acp_adapter.test_session_mcp_policy import owner
 from tests.waiting import wait_until
-from tools.mcp_tool import _server_connecting
+from tools.mcp.connection import _server_connecting
 from tools.mcp_tool_lifecycle import shutdown_mcp_servers
-from tools.mcp_tool_scope import _server_key
+from tools.mcp.models import _server_key
 
 # A peer that holds its handshake until the test opens its gate: the only way to have one scope
 # genuinely mid-connect while another scope tears down, without a timing race.

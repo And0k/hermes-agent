@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
 from tools.terminal_tool import _plan_execution, terminal_tool
 from tools.terminal_tool_background import foreground_deadline_handler
