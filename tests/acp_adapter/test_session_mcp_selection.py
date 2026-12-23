@@ -6,6 +6,8 @@ from gateway.session_local_mcp import EDITOR_MCP_CONNECT_TIMEOUT as _BUDGET
 _BOUND = _BUDGET + 8
 
 """Which editor MCP servers a session freezes, and under which names (#134889 ACP-8, ACP-9)."""
+from tools.mcp.models import get_runtime_store as _get_mcp_runtime_store
+_mcp_store = _get_mcp_runtime_store()
 import json
 import sys
 import time
@@ -28,7 +30,7 @@ def _editor_tools():
 
 def test_a_broken_editor_server_is_left_out_of_the_session(server_spec, tmp_path):
     from tools.registry import registry
-    from tools.mcp_tool import _servers
+    _servers = _mcp_store.servers
     silent = {'name': 'silent', 'command': sys.executable, 'args': ['-c', 'import time; time.sleep(120)'], 'env': []}
     authority = owner()
     started = time.monotonic()

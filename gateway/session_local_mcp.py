@@ -118,7 +118,7 @@ def session_scope(authority, sid):
 def _server_names(scope, servers):
     """Index -> ledger name: the editor's own server name (the model sees ``mcp__editor_github_<tag>__x``)
     plus a per-session tag, so two sessions borrowing same-named servers never adopt one connection."""
-    from tools.mcp_tool_schema import sanitize_mcp_name_component
+    from tools.mcp.schema import sanitize_mcp_name_component
     return {i: f"editor_{sanitize_mcp_name_component(spec['name'])}_"
                f"{hashlib.sha256(f'{scope}:{i}'.encode()).hexdigest()[:8]}" for i, spec in enumerate(servers)}
 
@@ -154,7 +154,7 @@ def _configs(servers, names, cwd):
         # One bounded eager discovery; no lazy or late schema refresh. The connect budget is the
         # editor server's own (``EDITOR_MCP_CONNECT_TIMEOUT``): a bridge that cannot boot inside it
         # would otherwise abort a turn that never needed the editor's tools.
-        config.update(connect_timeout=EDITOR_MCP_CONNECT_TIMEOUT, tool_timeout=30, lazy=False)
+        config.update(connect_timeout=EDITOR_MCP_CONNECT_TIMEOUT, timeout=30, lazy=False)
         configs[name] = config
     return configs
 
@@ -183,15 +183,13 @@ def _viewed(authority, scope):
 
 
 def _connected(scope, names):
-    from tools.mcp_tool import _servers
-    from tools.mcp_tool_scope import _server_key
-    # Inside the scope the ledger keys are ``(scope, name)``, never bare names.
-    return [i for i, name in names.items()
-            if _server_key(name, scope) in _servers and _servers[_server_key(name, scope)].session]
+    from tools.mcp.runtime import live_mcp_server_names_in_scope
+    live = set(live_mcp_server_names_in_scope(names.values(), scope))
+    return [i for i, name in names.items() if name in live]
 
 
 def _disconnect(held, scope):
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
     shutdown_mcp_servers(scope=scope)
     held.fingerprint = None
 
@@ -222,10 +220,10 @@ def _register_editor_servers(scope, servers, names, cwd):
     synchronous second pass of the same set, bounded: no loop, and nothing spawns beside a first
     attempt because a server that is already up is never a connect candidate.
     """
-    from tools import mcp_tool_discovery as _discovery
+    from tools.mcp.manager import _clear_connect_failure, register_mcp_servers
     configs = _configs(servers, names, cwd)
     started = time.monotonic()
-    _discovery.register_mcp_servers(configs)
+    register_mcp_servers(configs)
     connected = _connected(scope, names)
     missing = [i for i in names if i not in connected]
     if not missing:
@@ -246,13 +244,13 @@ def _register_editor_servers(scope, servers, names, cwd):
     for i in missing:
         logger.warning("Editor MCP server %r did not connect (%s) after %.1fs; retrying once in %.1fs",
                        names[i], errors[i] or 'no error recorded', first_pass, _RETRY_WAIT_SEC)
-        _discovery._clear_connect_failure(names[i])
+        _clear_connect_failure(names[i])
     time.sleep(_RETRY_WAIT_SEC)
     # The WHOLE set again, not just the missing names: a subset pass lets
     # ``register_connected_into_current_scope`` judge the omitted (still connected) siblings against
     # the profile's own ``mcp_servers`` config and strip their tool overlay — and an editor server is
     # never in that config. The servers that are already up are no candidate, so this spawns nothing.
-    _discovery.register_mcp_servers(configs)
+    register_mcp_servers(configs)
     connected = _connected(scope, names)
     retried = [i for i in missing if i in connected or _connect_attempts(names, [i])[i] > attempts[i]]
     unattempted = [names[i] for i in missing if i not in retried]
@@ -268,6 +266,8 @@ def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
     selection being frozen) may leave a server out; an execution needs every server its manifest
     was frozen with. A held connection is reused; the last borrower closes it unless a viewer remains."""
     from tools.registry import registry, session_tool_scope
+    from tools.mcp.manager import register_mcp_servers
+    from tools.mcp.models import session_owned_registration
     held = _held(authority, scope)
     # The cwd too: stdio servers run in it, so a committed workspace move respawns them there.
     wanted = fingerprint([servers, cwd])
@@ -281,7 +281,9 @@ def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
                 _disconnect(held, scope)
             connected = _connected(scope, names)
             if len(connected) != len(names):
-                connected = _register_editor_servers(scope, servers, names, cwd)
+                # The session's own editor servers: the one registration kept under its scope.
+                with session_owned_registration():
+                    connected = _register_editor_servers(scope, servers, names, cwd)
             held.fingerprint = wanted
             held.users += 1
         try:
@@ -433,15 +435,13 @@ def _live_tools_changed(scope, names):
     """Whether a held server's live ``tools/list`` differs from the tools its connection was
     discovered with. Editor servers ignore ``tools/list_changed`` (the manifest is frozen), so
     the admission start asks; an unanswered list (bounded) counts as unchanged."""
-    from tools import mcp_tool_loop
-    from tools.mcp_tool import _paginate_full_list, _servers
-    from tools.mcp_tool_scope import _server_key
+    from tools.mcp import runtime as mcp_tool_loop
+    from tools.mcp.connection import _paginate_full_list
 
     def dump(tools):
         return _json([tool.model_dump(mode='json') for tool in tools])
 
-    held = [server for server in (_servers.get(_server_key(name, scope)) for name in names.values())
-            if server is not None]
+    held = mcp_tool_loop.live_mcp_servers_in_scope(names.values(), scope)
 
     async def relist(server):
         async with server._rpc_lock:
@@ -547,7 +547,8 @@ async def prepare_branch_editor(authority, ref, servers, gate):
     shares the parent's scope or connections. ``(None, None)`` when no editor servers are involved.
 
     Discovery starts every server, so *gate* (the branch's prepare-only fences: receipt, revision,
-    generation, idle) runs first; an exact retry's durable receipt comes back as ``prepared``."""
+    generation, no unknown turn, no compression) runs first; an exact retry's durable receipt comes
+    back as ``prepared``."""
     from gateway.session_policy import restore_policy
     from persistence.authority.bindings import local_session_id
     try:

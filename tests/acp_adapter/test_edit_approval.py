@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
+from acp.schema import AllowedOutcome, RequestPermissionResponse
 
 from acp_adapter.edit_approval import (
     EditProposal,
@@ -15,7 +18,7 @@ from acp_adapter.edit_approval import (
     set_edit_approval_requester,
     should_auto_approve_edit,
 )
-from model_tools import handle_function_call
+from tools.calls import handle_function_call
 
 
 def teardown_function() -> None:
@@ -144,6 +147,14 @@ def test_multifile_v4a_patch_checks_every_real_path_not_the_joined_display_strin
     all_safe = f"*** Update File: {tmp_path}/a.py\n@@\n+a\n*** Update File: {tmp_path}/b.py\n@@\n+b\n"
     proposal = build_edit_proposal("patch", {"mode": "patch", "patch": all_safe})
     assert should_auto_approve_edit(proposal, "workspace_session", str(tmp_path))
+
+
+def test_v4a_without_mode_is_permissioned_per_header_path(tmp_path):
+    """A V4A call that omits ``mode`` (#156764) is still a V4A proposal, checked per header path."""
+    hidden_env = "*** Update File: .env\n@@\n+SECRET=x\n*** Update File: src/ok.py\n@@\n+ok\n"
+    proposal = build_edit_proposal("patch", {"patch": hidden_env, "path": "", "old_string": ""})
+    assert [Path(p).name for p in proposal.paths] == [".env", "ok.py"]
+    assert not should_auto_approve_edit(proposal, "session", str(tmp_path))
 
 
 def test_multifile_v4a_env_write_reaches_permission_prompt_e2e(tmp_path):
@@ -279,9 +290,9 @@ def test_edit_prompt_without_a_viewer_refuses_with_the_reason_and_never_waits(mo
     from gateway import session_local_editor as local_editor
 
     waited = []
-    monkeypatch.setattr("tools.approval._gateway_notify_cb", lambda route: (lambda data: None))
-    monkeypatch.setattr("tools.approval_context.is_local_interactive_session", lambda: True)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gate._gateway_notify_cb", lambda route: (lambda data: None))
+    monkeypatch.setattr("approval.context.is_local_interactive_session", lambda: True)
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         lambda *a, **k: waited.append(a) or {"resolved": False})
 
     answer = local_editor.request_editor_edit(EditProposal("write_file", "out.txt", None, "x", {}))
@@ -314,10 +325,10 @@ def _fake_authority(capabilities=("session:approve",), register_error=None):
 
 
 def _bind_turn(monkeypatch, authority):
-    from tools import approval_context
+    from approval import context as approval_context
 
-    monkeypatch.setattr("tools.approval._gateway_notify_cb", lambda route: (lambda data: None))
-    monkeypatch.setattr("tools.approval_context.is_local_interactive_session", lambda: True)
+    monkeypatch.setattr("approval.gate._gateway_notify_cb", lambda route: (lambda data: None))
+    monkeypatch.setattr("approval.context.is_local_interactive_session", lambda: True)
     monkeypatch.setattr("agent.delegation_context.is_delegated_child_process_context", lambda: False)
     approval_context.set_turn_authority((authority, "sid", 7))
 
@@ -336,12 +347,12 @@ def test_edit_prompt_is_published_to_the_attached_viewer_and_asked(monkeypatch):
     """The prompt must reach the session's viewers (a T3 card) and the edit is refused without a
     ``once`` answer: this is the "I have to confirm" contract."""
     from gateway import session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     authority = _fake_authority()
     _bind_turn(monkeypatch, authority)
     notified = []
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision", _fake_wait(notified, "once"))
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision", _fake_wait(notified, "once"))
     try:
         assert local_editor.request_editor_edit(
             EditProposal("write_file", "out.txt", None, "x", {})) is True
@@ -360,11 +371,11 @@ def test_edit_prompt_is_published_to_the_attached_viewer_and_asked(monkeypatch):
 
 def test_edit_prompt_denied_by_the_viewer_refuses_the_edit(monkeypatch):
     from gateway import session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     authority = _fake_authority()
     _bind_turn(monkeypatch, authority)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         _fake_wait([], "deny"))
     try:
         assert local_editor.request_editor_edit(
@@ -377,11 +388,11 @@ def test_edit_prompt_denied_by_the_viewer_refuses_the_edit(monkeypatch):
 def test_edit_prompt_is_refused_when_the_session_has_no_approver_attached(monkeypatch):
     """A subscriber without ``session:approve`` cannot answer, so asking it would hang the turn."""
     from gateway import session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     authority = _fake_authority(capabilities=("session:read",))
     _bind_turn(monkeypatch, authority)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         lambda *a, **k: pytest.fail("a prompt with no approver must not wait"))
     try:
         answer = local_editor.request_editor_edit(
@@ -395,12 +406,12 @@ def test_edit_prompt_is_refused_when_the_session_has_no_approver_attached(monkey
 
 def test_edit_prompt_is_refused_for_a_delegated_child(monkeypatch):
     from gateway import session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     authority = _fake_authority()
     _bind_turn(monkeypatch, authority)
     monkeypatch.setattr("agent.delegation_context.is_delegated_child_process_context", lambda: True)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         lambda *a, **k: pytest.fail("a delegated child must not prompt the parent's viewer"))
     try:
         answer = local_editor.request_editor_edit(
@@ -414,8 +425,8 @@ def test_edit_prompt_is_refused_when_no_notify_callback_is_registered(monkeypatc
     """Cron, ``-q`` and messaging sessions register no notifier: nobody is there to answer."""
     from gateway import session_local_editor as local_editor
 
-    monkeypatch.setattr("tools.approval._gateway_notify_cb", lambda route: None)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gate._gateway_notify_cb", lambda route: None)
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         lambda *a, **k: pytest.fail("no callback means no prompt"))
 
     answer = local_editor.request_editor_edit(EditProposal("write_file", "out.txt", None, "x", {}))
@@ -427,11 +438,11 @@ def test_edit_prompt_still_waits_when_publishing_to_the_viewer_fails(monkeypatch
     """A stale generation must not drop the request: the chat notification still asks, so the answer
     is honoured and the failure is logged rather than turned into a silent deny."""
     from gateway import session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     authority = _fake_authority(register_error=RuntimeError("stale generation"))
     _bind_turn(monkeypatch, authority)
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         _fake_wait([], "once"))
     try:
         assert local_editor.request_editor_edit(
@@ -457,13 +468,13 @@ def test_a_registered_door_is_an_approver_so_the_edit_is_asked(monkeypatch, tmp_
     yet a live registration means the card can be answered by prompt id, so the edit is asked
     (default/t_12081231). Once the lease lapses the old visible refusal comes back."""
     from gateway import approval_registry, session_local_editor as local_editor
-    from tools import approval_context
+    from approval import context as approval_context
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     authority = _fake_authority(capabilities=("session:read",))
     _bind_turn(monkeypatch, authority)
     notified = []
-    monkeypatch.setattr("tools.approval_gateway_wait._await_gateway_decision",
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
                         _fake_wait(notified, "once"))
     try:
         approval_registry.register("sid", "user:door", 60)
@@ -480,3 +491,128 @@ def test_a_registered_door_is_an_approver_so_the_edit_is_asked(monkeypatch, tmp_
         assert len(notified) == 1, "an expired registration publishes nothing"
     finally:
         approval_context.set_turn_authority(None)
+class TestProposalFollowsTheCallsBackend:
+    """The approval is still asked for a non-local edit, but its diff carries no host file content."""
+
+    @pytest.fixture
+    def host_file(self, tmp_path, monkeypatch):
+        from tools import terminal_tool
+
+        for name in ("_active_environments", "_last_activity", "_creation_locks", "_task_env_overrides",
+                     "_session_cwd", "_container_aliases"):
+            monkeypatch.setattr(terminal_tool, name, {})
+        target = tmp_path / "notes.txt"
+        target.write_text("host copy\n", encoding="utf-8")
+        return target
+
+    def _asked(self, tool, args):
+        proposals = []
+        set_edit_approval_requester(lambda proposal: proposals.append(proposal) or False)
+        result = json.loads(handle_function_call(tool, args, task_id="edit-task"))
+        assert "Edit approval denied" in result["error"]
+        assert len(proposals) == 1
+        return proposals[0]
+
+    def test_non_local_write_is_asked_without_the_host_before_state(self, host_file, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+
+        proposal = self._asked("write_file", {"path": str(host_file), "content": "new\n"})
+
+        assert proposal.old_text is None
+        assert proposal.new_text == "new\n"
+        assert host_file.read_text(encoding="utf-8") == "host copy\n"
+
+    def test_non_local_replace_shows_only_the_requested_strings(self, host_file, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+
+        proposal = self._asked("patch", {"mode": "replace", "path": str(host_file),
+                                         "old_string": "remote old", "new_string": "remote new"})
+
+        assert (proposal.old_text, proposal.new_text) == ("remote old", "remote new")
+
+    def test_non_local_v4a_patch_is_asked_without_the_host_before_state(self, host_file, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+        body = f"*** Update File: {host_file}\n@@\n-remote old\n+remote new\n"
+
+        proposal = self._asked("patch", {"mode": "patch", "patch": body})
+
+        assert (proposal.old_text, proposal.new_text) == (None, body)
+
+    def test_the_calls_own_task_backend_decides_not_the_process_default(self, host_file, monkeypatch):
+        from tools.terminal_tool import register_task_env_overrides
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        register_task_env_overrides("edit-task", {"env_type": "docker"})
+
+        proposal = self._asked("write_file", {"path": str(host_file), "content": "new\n"})
+
+        assert proposal.old_text is None
+
+    def test_edit_routed_to_the_users_device_omits_the_host_before_state(self, host_file, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+
+        proposal = build_edit_proposal("write_file", {"path": str(host_file), "content": "x", "device": "user"})
+
+        assert proposal is not None and proposal.old_text is None
+
+    def test_local_write_still_shows_the_before_state(self, host_file, monkeypatch):
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+
+        proposal = self._asked("write_file", {"path": str(host_file), "content": "new\n"})
+
+        assert proposal.old_text == "host copy\n"
+
+    def test_the_task_id_does_not_change_which_path_auto_approval_checks(self, host_file, monkeypatch):
+        from tools.terminal_tool import register_task_env_overrides
+
+        process, task_cwd = host_file.parent / "process", host_file.parent / "task"
+        process.mkdir()
+        task_cwd.mkdir()
+        scratch = host_file.parent / "scratch"
+        scratch.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch))  # keep pytest's tmp out of the allowance
+        monkeypatch.chdir(process)
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        register_task_env_overrides("edit-task", {"cwd": str(task_cwd)})
+        args = {"path": "notes.txt", "content": "x", "device": "user"}
+
+        with_task = build_edit_proposal("write_file", args, "edit-task")
+        without_task = build_edit_proposal("write_file", args)
+
+        assert with_task is not None and without_task is not None
+        assert with_task.path == without_task.path == str(process / "notes.txt")
+        assert should_auto_approve_edit(with_task, "workspace_session", str(process))
+        assert not should_auto_approve_edit(with_task, "workspace_session", str(task_cwd))
+
+
+@pytest.mark.parametrize(("option_id", "allowed"), [("allow_once", True), ("deny", False)])
+def test_requester_an_older_running_acp_process_imports_still_gates_edits(tmp_path, option_id, allowed):
+    """v0.21.6 to v0.22.2 import this factory on their first turn, after ``hermes update`` may have replaced
+    the file. Called as their ``_wire_turn_callbacks`` calls it: the user's answer decides the edit."""
+    from acp_adapter.edit_approval import make_acp_edit_approval_requester
+
+    asked, updates = [], []
+
+    async def request_permission(**kwargs):
+        asked.append(kwargs["session_id"])
+        return RequestPermissionResponse(outcome=AllowedOutcome(option_id=option_id, outcome="selected"))
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    target = tmp_path / "sample.txt"
+    try:
+        set_edit_approval_requester(make_acp_edit_approval_requester(
+            request_permission, loop, "s1", auto_approve_getter=lambda: ("ask", str(tmp_path)),
+            send_update=updates.append))
+        result = json.loads(handle_function_call(
+            "write_file", {"path": str(target), "content": "new\n"}, task_id="acp-older-process"))
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+    assert asked == ["s1"]
+    assert [u.status for u in updates] == ["completed" if allowed else "failed"]
+    assert target.exists() is allowed
+    assert ("denied by ACP client" in result.get("error", "")) is not allowed

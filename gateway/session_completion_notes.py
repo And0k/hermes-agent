@@ -76,7 +76,7 @@ def _ended_by_user(authority, session_id):
     timeout, an evict, a dropped socket, an orphan reap, an agent close - leaves the work resumable,
     so a result may still wake it. A wake in a chat the user ended would also run its re-dispatched
     child inside the wake turn, refused the background."""
-    from tools.async_delegation import refused_for_session
+    from agent.subagents.background import refused_for_session
     from gateway.session_viewer_close import ORPHAN_REASONS, _physical_target
     # A close still pending (its FIFO was busy) outlives a restart in ``pending_closes``; the refusal does not.
     pending = authority.pending_closes.get(session_id)

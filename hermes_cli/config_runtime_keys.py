@@ -34,6 +34,9 @@ CORE_RUNTIME_KEYS: dict[str, str] = {
     # The ACP adapter's answer door: one optional endpoint, defaulted by its reader, so a profile
     # that never sets it carries no generated section (acp_adapter/answer_door.py door_settings()).
     "acp.answer_door": "acp_adapter/answer_door.py door_settings() (unset = the loopback default)",
+    # Open dict read by available_personalities(); root ``personalities`` is the schema twin.
+    "agent.personalities": "hermes_cli/personality.py available_personalities()",
+    "dashboard.sessions": "hermes_cli/web_server_session_relay.py sessions_mode() (legacy|gateway; unset = gateway, legacy on Hermes Cloud)",
 }
 
 
@@ -84,8 +87,9 @@ def _active_manifests() -> Iterator:
     directory_keys = {manifest_key(m) for m in manifests}
     manifests += [m for m in discover_entrypoint_manifests() if manifest_key(m) not in directory_keys]
     disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
-    for manifest in resolve_manifest_winners(manifests).values():
-        verdict = gate_manifest(manifest, disabled, enabled)
+    winners = resolve_manifest_winners(manifests)
+    for manifest in winners.values():
+        verdict = gate_manifest(manifest, disabled, enabled, frozenset(winners))
         if (verdict.action != "placeholder" or verdict.enabled) and requires_hermes_error(manifest) is None:
             yield manifest
     memory = _selected_memory_provider_manifest()

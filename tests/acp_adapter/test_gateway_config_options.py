@@ -8,7 +8,7 @@ import asyncio
 import pytest
 from acp.schema import McpServerStdio, ModelInfo, SessionModelState
 
-from acp_adapter.server import HermesACPAgent
+from acp_adapter.gateway_server import GatewayACPAgent
 from hermes_cli.gateway_client import GatewayRPCError
 from tests.waiting import async_wait_until
 
@@ -64,7 +64,7 @@ async def test_a_model_pick_the_editor_cannot_confirm_answers_with_the_pickers_a
                 return dict(info)
             return {**_SNAPSHOT, 'info': dict(info)}
 
-    agent = HermesACPAgent()
+    agent = GatewayACPAgent()
     agent._gateway = RPC()
     agent._snapshots['s'] = {**_SNAPSHOT, 'edit_approval_policy': 'ask'}
     editor = _Editor()
@@ -101,7 +101,7 @@ async def test_no_editor_question_is_asked_before_the_open_replies(monkeypatch):
                 return dict(info)
             return dict(info)
 
-    agent = HermesACPAgent()
+    agent = GatewayACPAgent()
     agent._gateway = RPC()
     agent._snapshots['s'] = {**_SNAPSHOT, 'info': dict(info)}
     editor = _Editor()
@@ -142,7 +142,7 @@ async def test_a_busy_session_opens_on_its_stored_editor_servers_and_rebinds_at_
                 return {**_SNAPSHOT, 'info': dict(info)}
             return dict(info)
 
-    agent = HermesACPAgent()
+    agent = GatewayACPAgent()
     agent._gateway = RPC()
     agent._snapshots['s'] = {**_SNAPSHOT, 'info': dict(info)}
     agent._editor_mcp['s'] = stored
@@ -178,7 +178,7 @@ async def test_effort_pick_applies_through_the_reasoning_mutation_and_returns_th
                 return dict(info)
             return {'revision': 1, 'execution_generation': 1, 'info': dict(info)}
 
-    agent = HermesACPAgent()
+    agent = GatewayACPAgent()
     agent._gateway = RPC()
     agent._snapshots['s'] = {'revision': 1, 'execution_generation': 1}
     reply = await agent.set_config_option(config_id='reasoning_effort', session_id='s', value='high')

@@ -115,6 +115,11 @@ def lease_metadata(live_session_id: str, *, shared_runtime_url: Optional[str] = 
     it keeps today's behaviour -- the second client is refused, never attached.
     """
     metadata: dict[str, Any] = {"live_session_id": str(live_session_id)}
+    # The authority marker says this host re-checks the canonical ledger every turn
+    # (``_canonical_ledger_refusal``), so the session authority may adopt a legacy Bot Chat it holds
+    # (gateway/session_local_migration) instead of refusing every delivery while the pane stays open.
+    from hermes_cli.active_sessions import AUTHORITY_LEASE_KEY
+    metadata[AUTHORITY_LEASE_KEY] = 1
     url = str(shared_runtime_url or "").strip()
     if url:
         metadata["shared_runtime_url"] = url

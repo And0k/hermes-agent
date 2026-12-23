@@ -44,13 +44,12 @@ def validate_editor(source, editor):
 
 def request_editor_edit(proposal):
     from agent.delegation_context import is_delegated_child_process_context
-    from tools import approval
-    from tools.approval_context import (
+    from approval import gate as approval
+    from approval.context import (
         _get_approval_timeout, attached_approver, get_current_session_key, get_turn_authority,
         is_local_interactive_session,
     )
-    from tools.approval_gateway_wait import _await_gateway_decision
-
+    from approval.gateway_wait import _await_gateway_decision
     route = get_current_session_key()
     notify = approval._gateway_notify_cb(route)
     # A delegated child's approvals belong to the turn that dispatched it; its own session has no

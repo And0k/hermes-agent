@@ -13,7 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from tools.process_registry_notifications import heartbeat_output_tail
+from agent.completion_notices.rendering import heartbeat_output_tail
 
 if TYPE_CHECKING:
     from tools.process_registry import ProcessSession
