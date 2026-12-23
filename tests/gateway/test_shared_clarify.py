@@ -47,7 +47,7 @@ def test_a_pruned_clarify_wakes_its_waiter():
     it blocked forever behind an entry nobody can answer any more."""
     from gateway.session_events import SessionEvents
     from gateway.session_pending_controls import PendingControls
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     controls = PendingControls(SessionEvents())
     entry = clarify_gateway.register('owned-pruned-question', 'owned-pruned-route', 'Choose', ['a', 'b'])
@@ -64,7 +64,7 @@ def test_an_answer_under_a_newer_generation_is_not_lost():
     the answer is matched to the prompt id, not discarded by generation pruning."""
     from gateway.session_events import SessionEvents
     from gateway.session_pending_controls import PendingControls
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     controls = PendingControls(SessionEvents())
     entry = clarify_gateway.register('owned-reattached-question', 'owned-reattached-route', 'Choose', ['a', 'b'])
@@ -91,7 +91,7 @@ class _ObservedEvent(threading.Event):
 def _wait_in_thread(entry) -> tuple[threading.Thread, dict]:
     """Block the test's own waiter on *entry* and return once it is truly waiting."""
     from tests.waiting import wait_until
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     entry.event = _ObservedEvent()
     box = {}
@@ -109,7 +109,7 @@ async def test_a_stop_settles_the_clarify_its_turn_waits_on(tmp_path, monkeypatc
     on the thread that waits."""
     from types import SimpleNamespace
     from tests.gateway.test_session_authority_cancel_settlement import _authority, ACTOR, REF
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     db, authority = _authority(tmp_path, monkeypatch)
     agent = SimpleNamespace(interrupt=lambda *a, **k: None)
@@ -132,7 +132,7 @@ async def test_a_stop_settles_the_clarify_its_turn_waits_on(tmp_path, monkeypatc
 def test_a_slash_stop_settles_the_clarify_its_turn_waits_on():
     """The classic /stop, /new and eviction core settles the session's pending prompts too."""
     from tests.gateway.test_reaped_eviction_interrupts_run import _build_gateway, _RecordingAgent, KEY
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     events = []
     agent = _RecordingAgent(events, lambda: agent)

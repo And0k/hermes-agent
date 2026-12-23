@@ -130,7 +130,7 @@ def test_one_cancelled_connect_is_retried_once_and_the_session_keeps_its_tools(
     must not cost the turn: one retry, and the tools are there."""
     import logging
 
-    from tools import mcp_tool_discovery as discovery
+    from tools.mcp import manager as discovery
     from tools.registry import registry
 
     authority = owner()
@@ -156,7 +156,7 @@ def test_one_cancelled_connect_is_retried_once_and_the_session_keeps_its_tools(
 
 
 def test_a_server_that_never_connects_is_named_in_the_refusal(server_spec, tmp_path, monkeypatch):
-    from tools import mcp_tool_discovery as discovery
+    from tools.mcp import manager as discovery
 
     authority = owner()
     p = policy(authority, 'dead', server_spec, tmp_path)

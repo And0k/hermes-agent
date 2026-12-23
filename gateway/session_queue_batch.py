@@ -93,8 +93,8 @@ async def ready_batch(authority, ref, live, pending):
         if name not in keys and keys:
             # A native reply needs its own delivery envelope. Closing a chat also
             # makes results notes; a disconnected viewer alone does not.
-            from gateway.session_completion_notes import _closed_by_user
-            if live.source.platform != Platform.LOCAL or (not live.subscribers and _closed_by_user(authority, ref.session_id)):
+            from gateway.session_completion_notes import _ended_by_user
+            if live.source.platform != Platform.LOCAL or (not live.subscribers and _ended_by_user(authority, ref.session_id)):
                 break
         if keys.setdefault(name, key) != key:
             break

@@ -197,17 +197,17 @@ def _disconnect(held, scope):
 def _connect_errors(scope, names, indexes):
     """``{index: recorded connect error}`` for *indexes* of *names* — the text the summary and the
     per-server WARNING carry, ``None`` when the pass never attempted one."""
-    from tools.mcp_tool import _server_connect_errors
-    from tools.mcp_tool_scope import _server_key
-    return {i: _server_connect_errors.get(_server_key(names[i], scope)) for i in indexes}
+    from tools.mcp.models import _server_key, get_runtime_store
+    store = get_runtime_store()
+    return {i: store.connect_errors.get(_server_key(names[i], scope)) for i in indexes}
 
 
 def _connect_attempts(names, indexes):
     """``{index: consecutive failed connects}``: a value that grows between two reads is the only
     proof a second pass actually attempted the server."""
-    from tools.mcp_tool import _server_connect_failures
-    from tools.mcp_tool_scope import _server_key
-    return {i: _server_connect_failures.get(_server_key(names[i]), 0) for i in indexes}
+    from tools.mcp.models import _server_key, get_runtime_store
+    store = get_runtime_store()
+    return {i: store.connect_failures.get(_server_key(names[i]), 0) for i in indexes}
 
 
 def _register_editor_servers(scope, servers, names, cwd):
