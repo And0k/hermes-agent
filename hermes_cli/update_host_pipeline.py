@@ -72,7 +72,9 @@ def delegation_command(args, argv: list[str], env: Mapping[str, str] | None = No
     """
     if getattr(args, "gateway", False):
         return None
-    if len(argv) < 2 or os.path.basename(argv[0]) not in ("hermes", "hermes.exe") or argv[1] != "update":
+    # The `hermes` launcher is a `python -c` shim, so argv[0] is neither "hermes"
+    # nor a stable path; the subcommand word is the only reliable marker.
+    if len(argv) < 2 or argv[1] != "update":
         return None
     if any(flag in argv for flag in SKIP_FLAGS):
         return None

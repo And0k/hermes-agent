@@ -2309,6 +2309,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # merge origin/<target> INTO it after leaving a pre-update-<stamp> tag; a conflict stops the
         # update cleanly. `hermes update --switch-branch` overrides to switch for one run.
         "parked_branch_strategy": "switch",
+        # A host pipeline that owns promotion on this machine: a plain `hermes update` execs it
+        # (with the same flags) instead of the stock path. A relative first word resolves against
+        # the checkout root. The pipeline calls back with `--no-pipeline`. The gateway's own
+        # /update, the desktop updater and report-only flags never delegate.
+        "pipeline_command": None,
         # Refresh an installed cua-driver during `hermes update` (best-effort, macOS only). Turn off
         # e.g. on non-admin accounts where /Applications isn't writable.
         "refresh_cua_driver": True,

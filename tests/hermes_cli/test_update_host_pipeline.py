@@ -81,6 +81,12 @@ def test_the_gateways_own_update_keeps_the_stock_path(no_config):
     assert pipeline.delegation_command(_args(gateway=True), argv, env) is None
 
 
+def test_the_launcher_shim_still_delegates(no_config):
+    """`hermes` runs as `python -c ...`, so argv[0] is the shim, not a hermes path."""
+    env = {"HERMES_UPDATE_PIPELINE": "host-update"}
+    assert pipeline.delegation_command(_args(), ["-c", "update", "-y"], env) == ["host-update", "-y"]
+
+
 def test_an_internal_caller_without_the_cli_argv_keeps_the_stock_path(no_config):
     env = {"HERMES_UPDATE_PIPELINE": "scripts/host-update.sh"}
     assert pipeline.delegation_command(_args(), ["hermes", "--tui"], env) is None

@@ -6255,10 +6255,6 @@ export interface CanonicalApproverTouchParams {
   session_id: string
   lease_s?: number | null
 }
-export interface CanonicalSessionParams {
-  profile?: string | null
-  session_id: string
-}
 /** Open: the plugin's handler owns every other key. ``session_id`` names the session the call acts in and passes that session's authorization first. */
 export interface PluginRpcParams {
   session_id?: string | null
