@@ -123,4 +123,8 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update code and dependencies but defer the fleet restart. Use for updates "
              "running inside a gateway cgroup, then restart gateways separately.",
     )
+    update_parser.add_argument(
+        "--no-pipeline", action="store_true", default=False,
+        help="Run the stock update path even when the host configured one in "
+            "updates.pipeline_command (the pipeline itself calls back with this).")
     update_parser.set_defaults(func=cmd_update)

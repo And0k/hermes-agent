@@ -2025,6 +2025,8 @@ def cmd_update(args):
     retarget_to_owning_install(PROJECT_ROOT)
     if _update_preflight_handled(args):
         return
+    from hermes_cli.update_host_pipeline import delegate
+    delegate(args, sys.argv)
     gateway_mode = getattr(args, "gateway", False)
 
     _update_io_state = _install_hangup_protection(gateway_mode=gateway_mode)
