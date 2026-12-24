@@ -1221,7 +1221,7 @@ class GatewayStartupMixin:
         # gone, so nothing else can find the cgroup. The sweep reads the user manager's worker
         # units once and stops only what no live record claims (tools/process_registry_scope_sweep).
         with _log_suppressed(logging.WARNING, "Orphan worker-scope sweep: %s"):
-            from tools.process_registry import process_registry as _registry
+            from terminal_backends.process_registry import process_registry as _registry
             from tools.process_registry_scope_sweep import sweep_orphan_scopes
             collected_scopes = sweep_orphan_scopes(_registry)
             if collected_scopes:

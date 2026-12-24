@@ -350,7 +350,7 @@ def foreground_deadline_handler(
         return None
 
     def _handler(proc, output_so_far: str) -> dict:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,

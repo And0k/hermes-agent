@@ -538,7 +538,7 @@ class GatewayAgentCacheMixin:
             # so a Stop always ends the question it owns.
             with _log_suppressed(logging.WARNING, "Failed to clear pending clarify prompts for %s; continuing",
                                  session_key, exc_info=True):
-                from tools.clarify_gateway import clear_session
+                from approval.clarify_gateway import clear_session
                 clear_session(session_key)
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
